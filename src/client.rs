@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 
 use log::error;
 use pipewire::context::ContextRc;
-use pipewire::core::{self, CoreRc};
+use pipewire::core::{self, CoreRc, PW_ID_CORE};
 use pipewire::main_loop::MainLoopRc;
 use pipewire::metadata::MetadataListener;
 use pipewire::properties::{PropertiesBox, properties};
@@ -53,6 +53,7 @@ pub type SyncCallback = Box<dyn FnOnce()>;
 pub struct WorkerState {
     snapshot: ModelSnapshot,
     pending_syncs: HashMap<i32, SyncCallback>,
+    sync_generation: u64,
     active_streams: HashMap<NodeId, StreamRc>,
     active_stream_listeners: Vec<StreamListener<()>>,
     active_links: HashMap<LinkId, pipewire::link::Link>,
@@ -61,11 +62,20 @@ pub struct WorkerState {
     _default_metadata_listener: Option<MetadataListener>,
 }
 
+impl WorkerState {
+    /// Marks that an asynchronous PipeWire request (such as binding a proxy or
+    /// querying params) was issued and must be waited on by the next sync barrier.
+    pub fn mark_dirty(&mut self) {
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+    }
+}
+
 type SharedWorkerState = Rc<RefCell<WorkerState>>;
 
 pub type ExecuteFn = Box<dyn FnOnce(&mut WorkerState, &CoreRc) + Send>;
 
 pub enum Command {
+    Sync(Sender<PWResult<()>>),
     GetSnapshot(Sender<ModelSnapshot>),
     CreateStream {
         config: StreamConfig,
@@ -125,6 +135,18 @@ impl PipewireClient {
             command_tx: cmd_tx,
             _worker: Arc::new(handle),
         })
+    }
+
+    pub fn new_synced() -> PWResult<Self> {
+        let client = Self::new()?;
+        client.sync()?;
+        Ok(client)
+    }
+
+    /// Blocks until all currently registered object proxies and their listeners
+    /// have finished syncing with the PipeWire server.
+    pub fn sync(&self) -> PWResult<()> {
+        self.send_cmd(Command::Sync)
     }
 
     pub fn send_cmd<T>(
@@ -265,10 +287,9 @@ impl Worker {
         let _reg_listener = self.setup_registry_listener();
         let _core_listener = self.setup_core_listener();
 
-        self.sync_barrier_and_respond(ready_tx, ());
-
         let self_ = self.clone();
         let _cmd_listener = cmd_rx.attach(self.mainloop.loop_(), move |cmd| match cmd {
+            Command::Sync(responder) => self_.sync_until_settled(responder),
             Command::GetSnapshot(responder) => {
                 let snap = self_.state.borrow().snapshot.clone();
                 let _ = responder.send(snap);
@@ -304,6 +325,8 @@ impl Worker {
             Command::Shutdown => self_.mainloop.quit(),
         });
 
+        let _ = ready_tx.send(Ok(()));
+
         self.mainloop.run();
     }
 
@@ -330,13 +353,46 @@ impl Worker {
         }
     }
 
+    /// Repeatedly issues `core.sync(0)` until a full PipeWire round-trip completes
+    /// without binding new proxies or marking worker state dirty.
+    fn sync_until_settled(&self, responder: Sender<PWResult<()>>) {
+        let gen_before = self.state.borrow().sync_generation;
+        let self_ = self.clone();
+        let responder_ = responder.clone();
+
+        let sync_res = self.sync_barrier(move || {
+            if self_.state.borrow().sync_generation != gen_before {
+                self_.sync_until_settled(responder_);
+            } else {
+                let _ = responder_.send(Ok(()));
+            }
+        });
+
+        if let Err(err) = sync_res {
+            let _ = responder.send(Err(PipewireError::Core(err)));
+        }
+    }
+
+    fn bind_global<T: ProxyT>(
+        registry: &RegistryRc,
+        state: &mut WorkerState,
+        obj: &GlobalObject<&DictRef>,
+    ) -> Result<T, pipewire::Error> {
+        let proxy = registry.bind(obj)?;
+        state.mark_dirty();
+        Ok(proxy)
+    }
+
     fn setup_core_listener(&self) -> core::Listener {
         let state = Rc::clone(&self.state);
         self.core
             .add_listener_local()
-            .done(move |_id, seq| {
-                if let Some(cb) = state.borrow_mut().pending_syncs.remove(&seq.raw()) {
-                    cb();
+            .done(move |id, seq| {
+                if id == PW_ID_CORE {
+                    let cb = state.borrow_mut().pending_syncs.remove(&seq.raw());
+                    if let Some(cb) = cb {
+                        cb();
+                    }
                 }
             })
             .register()
@@ -465,13 +521,14 @@ impl Worker {
                     return;
                 }
 
-                let metadata_proxy: pipewire::metadata::Metadata = match self.registry.bind(obj) {
-                    Ok(proxy) => proxy,
-                    Err(e) => {
-                        error!("failed to bind default metadata proxy: {e}");
-                        return;
-                    }
-                };
+                let metadata_proxy: pipewire::metadata::Metadata =
+                    match Self::bind_global(&self.registry, &mut state, obj) {
+                        Ok(proxy) => proxy,
+                        Err(e) => {
+                            error!("failed to bind default metadata proxy: {e}");
+                            return;
+                        }
+                    };
 
                 let state_ = Rc::clone(&self.state);
                 let listener = metadata_proxy

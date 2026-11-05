@@ -1,5 +1,8 @@
 use clap::{Args, Parser, Subcommand};
 
+pub const DEFAULT_NORMALIZATION_LEVEL: f32 = 10.0;
+pub const DEFAULT_AUDIO_RING_BUFFER_SIZE_MILLIS: u64 = 1000;
+
 #[derive(Debug, Clone, Parser)]
 pub struct CliArgs {
     #[command(subcommand)]
@@ -36,7 +39,11 @@ pub struct PlayArgs {
     #[arg(short = 's', long = "source")]
     pub source_node_name: Option<String>,
 
-    /// Length of audio ring buffer in milliseconds. Use with caution! Buffer is 1 second long by default.
-    #[arg(short = 'b', long = "buffer-size")]
-    pub audio_ring_buffer_size_millis: Option<u64>,
+    /// Length of audio ring buffer in milliseconds. Use with caution!
+    #[arg(short = 'b', long = "buffer-size", default_value_t = DEFAULT_AUDIO_RING_BUFFER_SIZE_MILLIS)]
+    pub audio_ring_buffer_size_millis: u64,
+
+    /// Level in dB to normalize played audio volume to.
+    #[arg(short = 'n', long = "normalization-level", default_value_t = DEFAULT_NORMALIZATION_LEVEL)]
+    pub normalization_level: f32,
 }

@@ -11,10 +11,9 @@ use crate::{
 };
 
 pub fn play(client: &PipewireClient, args: PlayArgs) -> anyhow::Result<()> {
-    let buffer_size_millis = args.audio_ring_buffer_size_millis.unwrap_or(1000);
-    let audio_source =
-        AudioFileStream::new(&args.file_path, Duration::from_millis(buffer_size_millis))
-            .with_context(|| format!("failed to load audio file: {}", args.file_path))?;
+    let buffer_size = Duration::from_millis(args.audio_ring_buffer_size_millis);
+    let audio_source = AudioFileStream::new(&args.file_path, buffer_size)
+        .with_context(|| format!("failed to load audio file: {}", args.file_path))?;
     debug!("created audio source: {audio_source:?}");
 
     let stream = client

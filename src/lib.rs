@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub fn run(args: CliArgs) -> anyhow::Result<()> {
-    let client = PipewireClient::new().context("failed to initialize pipewire client")?;
+    let client = PipewireClient::new_synced().context("failed to initialize pipewire client")?;
 
     match args.command {
         Command::Play(args) => subcommands::play(&client, args),
