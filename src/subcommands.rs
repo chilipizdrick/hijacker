@@ -5,14 +5,14 @@ use log::debug;
 
 use crate::{
     args::{LinkArgs, PlayArgs},
-    audio_source::AudioFileStream,
+    audio_source::AudioFileDecoder,
     client::PipewireClient,
     types::{LinkToggleResult, ModelSnapshot, NodeId, NodeModel},
 };
 
 pub fn play(client: &PipewireClient, args: PlayArgs) -> anyhow::Result<()> {
     let buffer_size = Duration::from_millis(args.audio_ring_buffer_size_millis);
-    let audio_source = AudioFileStream::new(&args.file_path, buffer_size)
+    let audio_source = AudioFileDecoder::new(&args.file_path, buffer_size)
         .with_context(|| format!("failed to load audio file: {}", args.file_path))?;
     debug!("created audio source: {audio_source:?}");
 

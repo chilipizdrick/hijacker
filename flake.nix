@@ -15,33 +15,34 @@
     nix-github-actions,
     ...
   }: let
-    systems = [
-      "aarch64-linux"
-      "x86_64-linux"
-    ];
-    forAllSystems = nixpkgs.lib.genAttrs systems;
-    forAllPkgs = f: forAllSystems (system: let pkgs = nixpkgs.legacyPackages.${system}; in f pkgs);
+    forEachSystem = nixpkgs.lib.genAttrs nixpkgs.lib.systems.flakeExposed;
   in {
-    packages = forAllPkgs (pkgs: rec {
+    packages = forEachSystem (system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+    in rec {
       hijacker = pkgs.callPackage ./package.nix {};
       default = hijacker;
     });
 
-    devShells = forAllPkgs (pkgs: {
-      default = with pkgs; let
-        libs = [
-          clang-tools
-          llvmPackages.libstdcxxClang
-          pipewire
+    devShells = forEachSystem (system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+      libs = [
+        pkgs.clang-tools
+        pkgs.pipewire
+      ];
+    in {
+      default = pkgs.mkShell.override {stdenv = pkgs.llvmPackages.stdenv;} {
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          # pkgs.rustc
+          # pkgs.cargo
+          # pkgs.rustfmt
+          # pkgs.clippy
+          # pkgs.rust-analyzer
         ];
-      in
-        mkShell {
-          buildInputs =
-            [pkg-config]
-            ++ libs;
-          LD_LIBRARY_PATH = lib.makeLibraryPath libs;
-          CPATH = lib.makeSearchPathOutput "dev" "include" libs;
-        };
+        buildInputs = libs;
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs;
+      };
     });
 
     githubActions = nix-github-actions.lib.mkGithubMatrix {checks = self.packages;};

@@ -72,29 +72,29 @@ pub struct NodeModel {
     pub pid: Option<u32>,
 }
 
-impl NodeModel {
-    pub fn is_audio_source(&self) -> bool {
-        matches!(
-            self.media_class,
-            Some(MediaClass::AudioSource | MediaClass::AudioSourceVirtual)
-        )
-    }
-
-    pub fn is_audio_sink(&self) -> bool {
-        matches!(
-            self.media_class,
-            Some(MediaClass::AudioSink | MediaClass::AudioSinkVirtual)
-        )
-    }
-
-    pub fn is_stream_input(&self) -> bool {
-        matches!(self.media_class, Some(MediaClass::StreamInput))
-    }
-
-    pub fn is_stream_output(&self) -> bool {
-        matches!(self.media_class, Some(MediaClass::StreamOutput))
-    }
-}
+// impl NodeModel {
+//     pub fn is_audio_source(&self) -> bool {
+//         matches!(
+//             self.media_class,
+//             Some(MediaClass::AudioSource | MediaClass::AudioSourceVirtual)
+//         )
+//     }
+//
+//     pub fn is_audio_sink(&self) -> bool {
+//         matches!(
+//             self.media_class,
+//             Some(MediaClass::AudioSink | MediaClass::AudioSinkVirtual)
+//         )
+//     }
+//
+//     pub fn is_stream_input(&self) -> bool {
+//         matches!(self.media_class, Some(MediaClass::StreamInput))
+//     }
+//
+//     pub fn is_stream_output(&self) -> bool {
+//         matches!(self.media_class, Some(MediaClass::StreamOutput))
+//     }
+// }
 
 #[derive(Debug, Clone)]
 pub struct PortModel {
@@ -272,12 +272,18 @@ impl<'a> StreamBuilder<'a> {
 }
 
 pub struct ManagedStream {
-    pub node_id: NodeId,
+    node_id: NodeId,
     command_tx: pipewire::channel::Sender<Command>,
     finish_rx: Receiver<()>,
 }
 
 impl ManagedStream {
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    pub fn play_audio(&self, audio_source: Box<dyn AudioSource>) {}
+
     pub fn play(&self) {
         let _ = self.command_tx.send(Command::SetStreamState {
             node_id: self.node_id,

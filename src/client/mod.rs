@@ -1,3 +1,6 @@
+pub mod graph;
+pub mod types;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -26,7 +29,7 @@ use pipewire::types::ObjectType;
 use pipewire::{channel, spa};
 
 use crate::audio_source::AudioSource;
-use crate::types::{
+use types::{
     DefaultMetadata, Direction, LinkId, LinkModel, LinkToggleResult, MediaClass, ModelSnapshot,
     NodeId, NodeModel, PortId, PortModel, StreamBuilder, StreamConfig,
 };
@@ -47,19 +50,25 @@ pub enum PipewireError {
 
 pub type PWResult<T> = std::result::Result<T, PipewireError>;
 
-pub type SyncCallback = Box<dyn FnOnce()>;
-
 #[derive(Default)]
 pub struct WorkerState {
     snapshot: ModelSnapshot,
     pending_syncs: HashMap<i32, SyncCallback>,
     sync_generation: u64,
-    active_streams: HashMap<NodeId, StreamRc>,
-    active_stream_listeners: Vec<StreamListener<()>>,
-    active_links: HashMap<LinkId, pipewire::link::Link>,
-    global_objects: HashMap<u32, GlobalObject<PropertiesBox>>,
-    _default_metadata_proxy: Option<pipewire::metadata::Metadata>,
-    _default_metadata_listener: Option<MetadataListener>,
+    active_streams: HashMap<NodeId, StreamRc>,        // -
+    active_stream_listeners: Vec<StreamListener<()>>, // -
+    active_links: HashMap<LinkId, pipewire::link::Link>, // -
+    global_objects: HashMap<u32, GlobalObject<PropertiesBox>>, // -
+    _default_metadata_proxy: Option<pipewire::metadata::Metadata>, // -
+    _default_metadata_listener: Option<MetadataListener>, // -
+}
+
+pub type SyncCallback = Box<dyn FnOnce()>;
+
+#[derive(Default)]
+struct SyncEngine {
+    pending_sync_callbacks: HashMap<i32, SyncCallback>,
+    sync_generation: u32,
 }
 
 impl WorkerState {
@@ -109,14 +118,15 @@ pub struct PipewireClient {
 }
 
 impl PipewireClient {
-    pub fn new() -> PWResult<Self> {
+    pub fn new(client_name: impl Into<String>) -> PWResult<Self> {
         let (cmd_tx, cmd_rx) = pipewire::channel::channel::<Command>();
         let (ready_tx, ready_rx) = mpsc::channel();
 
+        let client_name = client_name.into();
         let handle = thread::Builder::new()
-            .name("pipewire-worker".into())
+            .name("PipewireWorker".into())
             .spawn(move || {
-                let worker = match Worker::new() {
+                let worker = match Worker::new(client_name) {
                     Ok(w) => w,
                     Err(e) => {
                         let _ = ready_tx.send(Err(PipewireError::Core(e)));
@@ -137,8 +147,8 @@ impl PipewireClient {
         })
     }
 
-    pub fn new_synced() -> PWResult<Self> {
-        let client = Self::new()?;
+    pub fn new_synced(client_name: impl Into<String>) -> PWResult<Self> {
+        let client = Self::new(client_name)?;
         client.sync()?;
         Ok(client)
     }
@@ -264,10 +274,10 @@ pub struct Worker {
 }
 
 impl Worker {
-    fn new() -> Result<Self, pipewire::Error> {
+    fn new(client_name: String) -> Result<Self, pipewire::Error> {
         let mainloop = MainLoopRc::new(None)?;
         let props = properties! {
-            "pipewire.client.name" => "hijacker",
+            "pipewire.client.name" => client_name,
             "media.category" => "Manager",
         };
         let context = ContextRc::new(&mainloop, Some(props))?;
@@ -787,7 +797,7 @@ impl Worker {
 }
 
 fn parse_named_entry(object: &str) -> Option<String> {
-    let stripped_obj = object.trim().strip_circumfix("{", "}")?.trim();
+    let stripped_obj = object.trim().strip_circumfix('{', '}')?.trim();
     let stripped_obj = stripped_obj.strip_suffix(',').unwrap_or(stripped_obj);
     let mut prop_value = stripped_obj.split(':');
     let prop = prop_value.next()?.trim().strip_circumfix('"', '"')?;
