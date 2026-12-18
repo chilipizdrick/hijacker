@@ -114,7 +114,8 @@ impl Worker {
     }
 
     pub(crate) fn set_stream_state(&self, node_id: NodeId, playing: bool) {
-        if let Some(stream) = self.state.borrow().graph.get_stream(node_id) {
+        let stream = self.state.borrow().graph.get_stream(node_id).cloned();
+        if let Some(stream) = stream {
             let _ = stream.set_active(playing);
         }
     }
@@ -176,10 +177,11 @@ impl Worker {
             }
         });
 
-        if let Err(err) = sync_res
-            && let Some(cb) = on_done.borrow_mut().take()
-        {
-            cb(Err(PipewireError::Core(err)));
+        if let Err(err) = sync_res {
+            let cb = on_done.borrow_mut().take();
+            if let Some(cb) = cb {
+                cb(Err(PipewireError::Core(err)));
+            }
         }
     }
 
@@ -188,7 +190,10 @@ impl Worker {
         self.core
             .add_listener_local()
             .done(move |id, seq| {
-                if let Some(cb) = state.borrow_mut().sync_engine.take_done_callback(id, seq) {
+                // Bind `cb` in a separate statement so `RefMut<WorkerState>` is
+                // dropped before invoking `cb()`, which may re-borrow `state`.
+                let cb = state.borrow_mut().sync_engine.take_done_callback(id, seq);
+                if let Some(cb) = cb {
                     cb();
                 }
             })

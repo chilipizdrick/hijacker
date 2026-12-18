@@ -5,8 +5,6 @@ use pipewire::spa::{
     sys::spa_audio_channel,
 };
 
-use crate::client::{PWResult, PipewireError};
-
 pub mod audio_file_stream;
 
 pub use audio_file_stream::{AudioFileStream, AudioSourceError};
@@ -20,64 +18,99 @@ const NATIVE_F32_FORMAT: AudioFormat = AudioFormat::F32LE;
 #[cfg(target_endian = "big")]
 const NATIVE_F32_FORMAT: AudioFormat = AudioFormat::F32BE;
 
-/// Format specification for an interleaved native-endian `f32` [`AudioSource`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AudioSpecError {
+    #[error("audio sample rate must be greater than zero")]
+    ZeroSampleRate,
+    #[error("audio channel count must be greater than zero")]
+    ZeroChannels,
+    #[error("audio channel count {count} exceeds maximum of {max}")]
+    TooManyChannels { count: u32, max: usize },
+}
+
+/// Validated format specification for an interleaved native-endian `f32` [`AudioSource`].
+///
+/// Always guarantees `sample_rate > 0` and `1 <= channels <= MAX_AUDIO_CHANNELS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSpec {
-    pub sample_rate: u32,
-    pub layout: ChannelLayout,
+    sample_rate: u32,
+    layout: ChannelLayout,
 }
 
 impl AudioSpec {
-    pub fn mono(sample_rate: u32) -> Self {
-        Self {
-            sample_rate,
-            layout: ChannelLayout::Positioned(vec![ChannelPosition::Mono]),
+    /// Validates `sample_rate` and `layout`, returning an error if `sample_rate == 0`
+    /// or channel count is not in `1..=MAX_AUDIO_CHANNELS`.
+    pub fn try_new(sample_rate: u32, layout: ChannelLayout) -> Result<Self, AudioSpecError> {
+        if sample_rate == 0 {
+            return Err(AudioSpecError::ZeroSampleRate);
         }
+
+        let channels = layout.channels();
+        if channels == 0 {
+            return Err(AudioSpecError::ZeroChannels);
+        }
+        if channels as usize > MAX_AUDIO_CHANNELS {
+            return Err(AudioSpecError::TooManyChannels {
+                count: channels,
+                max: MAX_AUDIO_CHANNELS,
+            });
+        }
+
+        Ok(Self {
+            sample_rate,
+            layout,
+        })
+    }
+
+    /// Creates a validated `AudioSpec`, panicking if `sample_rate == 0` or
+    /// channel count is outside `1..=MAX_AUDIO_CHANNELS`.
+    pub fn new(sample_rate: u32, layout: ChannelLayout) -> Self {
+        Self::try_new(sample_rate, layout).unwrap_or_else(|err| panic!("invalid AudioSpec: {err}"))
+    }
+
+    pub fn mono(sample_rate: u32) -> Self {
+        Self::new(
+            sample_rate,
+            ChannelLayout::Positioned(vec![ChannelPosition::Mono]),
+        )
     }
 
     pub fn stereo(sample_rate: u32) -> Self {
-        Self {
+        Self::new(
             sample_rate,
-            layout: ChannelLayout::Positioned(vec![
+            ChannelLayout::Positioned(vec![
                 ChannelPosition::FrontLeft,
                 ChannelPosition::FrontRight,
             ]),
-        }
+        )
     }
 
     pub fn positioned(sample_rate: u32, positions: impl Into<Vec<ChannelPosition>>) -> Self {
-        Self {
-            sample_rate,
-            layout: ChannelLayout::Positioned(positions.into()),
-        }
+        Self::new(sample_rate, ChannelLayout::Positioned(positions.into()))
     }
 
     pub fn unpositioned(sample_rate: u32, channels: u32) -> Self {
-        Self {
-            sample_rate,
-            layout: ChannelLayout::Unpositioned(channels),
-        }
+        Self::new(sample_rate, ChannelLayout::Unpositioned(channels))
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn layout(&self) -> &ChannelLayout {
+        &self.layout
     }
 
     pub fn channels(&self) -> u32 {
         self.layout.channels()
     }
 
-    /// Converts this spec into a PipeWire `AudioInfoRaw` configured for
-    /// native-endian `f32` PCM, validating sample rate and channel count.
-    pub(crate) fn to_spa_audio_info(&self) -> PWResult<AudioInfoRaw> {
-        if self.sample_rate == 0 {
-            return Err(PipewireError::StreamCreation(
-                "audio sample rate must be greater than zero".into(),
-            ));
-        }
-
+    /// Converts this validated spec into a PipeWire `AudioInfoRaw` configured
+    /// for native-endian `f32` PCM.
+    pub(crate) fn to_spa_audio_info(&self) -> AudioInfoRaw {
         let channels = self.channels();
-        if channels == 0 || channels as usize > MAX_AUDIO_CHANNELS {
-            return Err(PipewireError::StreamCreation(format!(
-                "unsupported channel count {channels} (must be between 1 and {MAX_AUDIO_CHANNELS})"
-            )));
-        }
+        debug_assert!(self.sample_rate > 0);
+        debug_assert!(channels > 0 && channels as usize <= MAX_AUDIO_CHANNELS);
 
         let mut info = AudioInfoRaw::new();
         info.set_format(NATIVE_F32_FORMAT);
@@ -98,7 +131,7 @@ impl AudioSpec {
             }
         }
 
-        Ok(info)
+        info
     }
 }
 
@@ -225,7 +258,7 @@ mod tests {
     #[test]
     fn audio_spec_converts_to_spa_audio_info() {
         let stereo = AudioSpec::stereo(48_000);
-        let info = stereo.to_spa_audio_info().expect("valid stereo spec");
+        let info = stereo.to_spa_audio_info();
         assert_eq!(info.format(), NATIVE_F32_FORMAT);
         assert_eq!(info.rate(), 48_000);
         assert_eq!(info.channels(), 2);
@@ -233,7 +266,7 @@ mod tests {
         assert_eq!(info.position()[1], pipewire::spa::sys::SPA_AUDIO_CHANNEL_FR);
 
         let mono = AudioSpec::mono(44_100);
-        let mono_info = mono.to_spa_audio_info().expect("valid mono spec");
+        let mono_info = mono.to_spa_audio_info();
         assert_eq!(mono_info.channels(), 1);
         assert_eq!(
             mono_info.position()[0],
@@ -241,23 +274,36 @@ mod tests {
         );
 
         let unpos = AudioSpec::unpositioned(48_000, 4);
-        let unpos_info = unpos.to_spa_audio_info().expect("valid unpositioned spec");
+        let unpos_info = unpos.to_spa_audio_info();
         assert_eq!(unpos_info.channels(), 4);
         assert!(unpos_info.flags().contains(AudioInfoRawFlags::UNPOSITIONED));
     }
 
     #[test]
-    fn audio_spec_rejects_invalid_rate_and_channels() {
-        assert!(AudioSpec::stereo(0).to_spa_audio_info().is_err());
-        assert!(
-            AudioSpec::unpositioned(48_000, 0)
-                .to_spa_audio_info()
-                .is_err()
+    fn audio_spec_try_new_rejects_invalid_rate_and_channels() {
+        assert_eq!(
+            AudioSpec::try_new(0, ChannelLayout::Unpositioned(2)),
+            Err(AudioSpecError::ZeroSampleRate)
         );
-        assert!(
-            AudioSpec::unpositioned(48_000, (MAX_AUDIO_CHANNELS + 1) as u32)
-                .to_spa_audio_info()
-                .is_err()
+        assert_eq!(
+            AudioSpec::try_new(48_000, ChannelLayout::Unpositioned(0)),
+            Err(AudioSpecError::ZeroChannels)
         );
+        assert_eq!(
+            AudioSpec::try_new(
+                48_000,
+                ChannelLayout::Unpositioned((MAX_AUDIO_CHANNELS + 1) as u32),
+            ),
+            Err(AudioSpecError::TooManyChannels {
+                count: (MAX_AUDIO_CHANNELS + 1) as u32,
+                max: MAX_AUDIO_CHANNELS,
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid AudioSpec")]
+    fn audio_spec_new_panics_on_zero_rate() {
+        let _ = AudioSpec::stereo(0);
     }
 }

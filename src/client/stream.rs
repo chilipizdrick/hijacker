@@ -199,7 +199,7 @@ pub(crate) fn create_playback_stream(
     stream_finished_tx: Sender<()>,
     responder: Sender<PWResult<NodeId>>,
 ) -> PWResult<()> {
-    let audio_info = audio_source.audio_spec().to_spa_audio_info()?;
+    let audio_info = audio_source.audio_spec().to_spa_audio_info();
     let num_channels = audio_info.channels();
 
     let props = build_stream_properties(num_channels);

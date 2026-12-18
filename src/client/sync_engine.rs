@@ -106,22 +106,19 @@ mod tests {
         );
         assert!(!engine.is_settled());
 
+        let seq = AsyncSeq::from_seq(42);
         let called = Rc::new(Cell::new(false));
         let called_ = Rc::clone(&called);
         engine
             .pending_sync_callbacks
-            .insert(42, Box::new(move || called_.set(true)));
+            .insert(seq.raw(), Box::new(move || called_.set(true)));
 
         // Non-core object IDs must be ignored.
-        assert!(
-            engine
-                .take_done_callback(99, AsyncSeq::from_raw(42))
-                .is_none()
-        );
+        assert!(engine.take_done_callback(99, seq).is_none());
         assert!(engine.has_pending_syncs());
 
         let cb = engine
-            .take_done_callback(PW_ID_CORE, AsyncSeq::from_raw(42))
+            .take_done_callback(PW_ID_CORE, seq)
             .expect("expected pending sync callback");
         assert!(!engine.has_pending_syncs());
         cb();

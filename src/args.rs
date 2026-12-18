@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 
 pub const DEFAULT_NORMALIZATION_LEVEL: f32 = 10.0;
@@ -13,7 +15,7 @@ pub struct CliArgs {
 pub enum Command {
     /// Play audio into all nodes connected to a provided or default audio source
     Play(PlayArgs),
-    /// Link source node to sink node (preferrably preserving port channel)
+    /// Link source node to sink node (preferably preserving port channel)
     Link(LinkArgs),
     /// Like using `play`, but tries to use the provided node as default "microphone", or falls back to the configured default
     CleverPlay(PlayArgs),
@@ -32,7 +34,7 @@ pub struct LinkArgs {
 #[derive(Debug, Clone, Args)]
 pub struct PlayArgs {
     /// Path to the audio file to be played
-    pub file_path: String,
+    pub file_path: PathBuf,
 
     /// Name of the audio source node to use as the reference "microphone". If not specified, the default
     /// audio source node will be used.

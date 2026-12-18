@@ -14,8 +14,8 @@ use pipewire::channel;
 use pipewire::core::CoreRc;
 
 pub use audio_source::{
-    AudioFileStream, AudioSource, AudioSourceError, AudioSpec, ChannelLayout, ChannelPosition,
-    ReadStatus,
+    AudioFileStream, AudioSource, AudioSourceError, AudioSpec, AudioSpecError, ChannelLayout,
+    ChannelPosition, ReadStatus,
 };
 pub use graph::{
     DefaultMetadataModel, Direction, Graph, GraphSyncStatus, LinkId, LinkModel, MediaClass, Models,

@@ -13,7 +13,7 @@ use symphonia::core::formats::{FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 
 use super::{
-    AudioSource, AudioSpec, ChannelLayout, ChannelPosition, MAX_AUDIO_CHANNELS, ReadStatus,
+    AudioSource, AudioSpec, AudioSpecError, ChannelLayout, ChannelPosition, ReadStatus,
 };
 
 const MIN_SLEEP_MICROS: u64 = 2_000;
@@ -33,8 +33,8 @@ pub enum AudioSourceError {
     MissingSampleRate,
     #[error("missing channel layout in audio codec parameters")]
     MissingChannels,
-    #[error("audio track has {count} channels, exceeding maximum of {max}")]
-    TooManyChannels { count: u32, max: usize },
+    #[error(transparent)]
+    InvalidSpec(#[from] AudioSpecError),
     #[error("failed to create audio decoder: {0}")]
     DecoderInit(SymphoniaError),
     #[error("failed to spawn audio decoder thread: {0}")]
@@ -109,7 +109,7 @@ impl AudioFileStream {
             .map_err(AudioSourceError::DecoderInit)?;
 
         let channel_count = audio_spec.channels();
-        let sample_rate = audio_spec.sample_rate;
+        let sample_rate = audio_spec.sample_rate();
         let capacity =
             calculate_ring_buffer_capacity(ring_buffer_length, sample_rate, channel_count);
         let (producer, consumer) = RingBuffer::new(capacity);
@@ -216,12 +216,6 @@ impl TryFrom<&Channels> for ChannelLayout {
         if count == 0 {
             return Err(AudioSourceError::MissingChannels);
         }
-        if count > MAX_AUDIO_CHANNELS {
-            return Err(AudioSourceError::TooManyChannels {
-                count: count as u32,
-                max: MAX_AUDIO_CHANNELS,
-            });
-        }
 
         match channels {
             // Symphonia encodes mono as a single `FRONT_CENTER` bit.
@@ -256,7 +250,6 @@ impl TryFrom<&AudioCodecParameters> for AudioSpec {
     fn try_from(params: &AudioCodecParameters) -> Result<Self, Self::Error> {
         let sample_rate = params
             .sample_rate
-            .filter(|&rate| rate > 0)
             .ok_or(AudioSourceError::MissingSampleRate)?;
         let channels = params
             .channels
@@ -264,10 +257,7 @@ impl TryFrom<&AudioCodecParameters> for AudioSpec {
             .ok_or(AudioSourceError::MissingChannels)?;
         let layout = ChannelLayout::try_from(channels)?;
 
-        Ok(Self {
-            sample_rate,
-            layout,
-        })
+        Ok(Self::try_new(sample_rate, layout)?)
     }
 }
 
@@ -275,16 +265,8 @@ impl TryFrom<&SymphoniaAudioSpec> for AudioSpec {
     type Error = AudioSourceError;
 
     fn try_from(spec: &SymphoniaAudioSpec) -> Result<Self, Self::Error> {
-        let sample_rate = spec.rate();
-        if sample_rate == 0 {
-            return Err(AudioSourceError::MissingSampleRate);
-        }
         let layout = ChannelLayout::try_from(spec.channels())?;
-
-        Ok(Self {
-            sample_rate,
-            layout,
-        })
+        Ok(Self::try_new(spec.rate(), layout)?)
     }
 }
 
