@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io,
     mem::size_of,
@@ -155,14 +155,135 @@ impl PipewireClient {
     }
 }
 
+/// Unified per-stream lifecycle state shared between its PipeWire callbacks and [`crate::Graph`].
+///
+/// Centralizes readiness (`Connecting -> Active`) and terminal signaling (`finish_tx`) so
+/// every exit path (`Finished`, `Error`, `Unconnected`, graph removal) obeys the same contract.
+pub(crate) struct StreamControl {
+    lifecycle: StreamLifecycle,
+    playing: Cell<bool>,
+    finish_tx: Option<Sender<PWResult<()>>>,
+}
+
+enum StreamLifecycle {
+    Connecting {
+        responder: Sender<PWResult<NodeId>>,
+        ready_state: StreamState,
+        autoplay: bool,
+    },
+    Active {
+        node_id: NodeId,
+    },
+    Terminated,
+}
+
+enum TerminateAction {
+    FailPending {
+        responder: Sender<PWResult<NodeId>>,
+        err: PipewireError,
+    },
+    DestroyActive {
+        node_id: NodeId,
+    },
+    AlreadyTerminated,
+}
+
+impl StreamControl {
+    fn new(
+        responder: Sender<PWResult<NodeId>>,
+        finish_tx: Sender<PWResult<()>>,
+        autoconnect: bool,
+        autoplay: bool,
+    ) -> Self {
+        let ready_state = if autoconnect {
+            StreamState::Streaming
+        } else {
+            StreamState::Paused
+        };
+        Self {
+            lifecycle: StreamLifecycle::Connecting {
+                responder,
+                ready_state,
+                autoplay,
+            },
+            playing: Cell::new(autoplay),
+            finish_tx: Some(finish_tx),
+        }
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.playing.get()
+    }
+
+    pub(crate) fn set_playing(&self, playing: bool) {
+        self.playing.set(playing);
+    }
+
+    pub(crate) fn finish(&mut self, result: PWResult<()>) {
+        if let Some(tx) = self.finish_tx.take() {
+            let _ = tx.send(result);
+        }
+    }
+
+    pub(crate) fn on_node_removed(&mut self) {
+        if matches!(self.lifecycle, StreamLifecycle::Active { .. }) {
+            self.lifecycle = StreamLifecycle::Terminated;
+            self.finish(Err(PipewireError::StreamError(
+                "stream node removed from graph".into(),
+            )));
+        }
+    }
+
+    fn try_promote(
+        &mut self,
+        old: &StreamState,
+        new: &StreamState,
+        node_id: NodeId,
+    ) -> Option<(Sender<PWResult<NodeId>>, bool)> {
+        let StreamLifecycle::Connecting { ready_state, .. } = &self.lifecycle else {
+            return None;
+        };
+        let ready = match ready_state {
+            StreamState::Streaming => *new == StreamState::Streaming && *old == StreamState::Paused,
+            StreamState::Paused => *new == StreamState::Paused,
+            _ => false,
+        };
+        if !ready {
+            return None;
+        }
+        let StreamLifecycle::Connecting {
+            responder,
+            autoplay,
+            ..
+        } = std::mem::replace(&mut self.lifecycle, StreamLifecycle::Active { node_id })
+        else {
+            unreachable!();
+        };
+        Some((responder, autoplay))
+    }
+
+    fn terminate(&mut self, err_msg: String) -> TerminateAction {
+        match std::mem::replace(&mut self.lifecycle, StreamLifecycle::Terminated) {
+            StreamLifecycle::Connecting { responder, .. } => TerminateAction::FailPending {
+                responder,
+                err: PipewireError::StreamCreation(err_msg),
+            },
+            StreamLifecycle::Active { node_id } => {
+                self.finish(Err(PipewireError::StreamError(err_msg)));
+                TerminateAction::DestroyActive { node_id }
+            }
+            StreamLifecycle::Terminated => TerminateAction::AlreadyTerminated,
+        }
+    }
+}
+
 /// Holds a stream and its listener until PipeWire assigns a `NodeId` and the
 /// stream can be promoted into [`crate::Graph`].
 pub(crate) struct PendingStream {
     // Listener MUST be declared before stream so Rust drops it first.
     pub(crate) listener: StreamListener<()>,
     pub(crate) stream: StreamRc,
-    pub(crate) playing: Rc<Cell<bool>>,
-    failed: bool,
+    pub(crate) control: Rc<RefCell<StreamControl>>,
 }
 
 #[derive(Default)]
@@ -183,34 +304,20 @@ impl PendingStreams {
         id: u64,
         stream: StreamRc,
         listener: StreamListener<()>,
-        playing: Rc<Cell<bool>>,
+        control: Rc<RefCell<StreamControl>>,
     ) {
         self.entries.insert(
             id,
             PendingStream {
                 listener,
                 stream,
-                playing,
-                failed: false,
+                control,
             },
         );
     }
 
     pub(crate) fn take(&mut self, id: u64) -> Option<PendingStream> {
         self.entries.remove(&id)
-    }
-
-    /// Marks `id` as failed if it is still pending and not already marked.
-    /// Returns `true` only on the first failure transition.
-    pub(crate) fn mark_failed(&mut self, id: u64) -> bool {
-        let Some(entry) = self.entries.get_mut(&id) else {
-            return false;
-        };
-        if entry.failed {
-            return false;
-        }
-        entry.failed = true;
-        true
     }
 
     pub(crate) fn remove(&mut self, id: u64) {
@@ -220,7 +327,7 @@ impl PendingStreams {
 
 /// Creates, registers, and connects a PipeWire audio playback stream on the
 /// worker thread. Synchronous setup errors are returned immediately; once
-/// connected, `responder` is resolved asynchronously from `state_changed`.
+/// ready, `responder` is resolved asynchronously from `state_changed`.
 pub(crate) fn create_playback_stream(
     worker: &Worker,
     config: StreamConfig,
@@ -238,33 +345,29 @@ pub(crate) fn create_playback_stream(
     let format_pod = serialize_audio_format_pod(&audio_info)?;
 
     let pending_id = worker.state().borrow_mut().pending_streams.alloc_id();
-    let worker_ = worker.clone();
-    let autoplay = config.autoplay;
-    let playing = Rc::new(Cell::new(autoplay));
-    let playing_ = Rc::clone(&playing);
-    let mut eof_tx = Some(stream_finished_tx.clone());
-    let mut error_tx = Some(stream_finished_tx);
+    let weak_worker = worker.downgrade();
+    let control = Rc::new(RefCell::new(StreamControl::new(
+        responder,
+        stream_finished_tx,
+        config.autoconnect,
+        config.autoplay,
+    )));
+    let state_control = Rc::clone(&control);
+    let process_control = Rc::clone(&control);
     let listener = stream
         .add_local_listener()
         .state_changed(move |stream, _, old, new| {
-            handle_stream_state_change(
-                &worker_,
-                pending_id,
-                autoplay,
-                &responder,
-                &mut error_tx,
-                stream,
-                old,
-                new,
-            );
+            let Some(worker) = weak_worker.upgrade() else {
+                return;
+            };
+            handle_stream_state_change(&worker, pending_id, &state_control, stream, old, new);
         })
         .process(move |stream, _| {
             process_audio_buffer(
                 stream,
                 audio_source.as_mut(),
                 num_channels,
-                &playing_,
-                &mut eof_tx,
+                &process_control,
             );
         })
         .register()
@@ -276,7 +379,7 @@ pub(crate) fn create_playback_stream(
         pending_id,
         stream.clone(),
         listener,
-        playing,
+        control,
     );
 
     if let Err(err) = connect_playback_stream(&stream, &config, &format_pod) {
@@ -333,119 +436,96 @@ fn connect_playback_stream(
         .map_err(|e| PipewireError::StreamCreation(e.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_stream_state_change(
     worker: &Worker,
     pending_id: u64,
-    autoplay: bool,
-    responder: &Sender<PWResult<NodeId>>,
-    error_tx: &mut Option<Sender<PWResult<()>>>,
+    control: &RefCell<StreamControl>,
     stream: &Stream,
     old: StreamState,
     new: StreamState,
 ) {
     match new {
-        StreamState::Streaming if old == StreamState::Paused && stream.node_id() != ID_ANY => {
+        StreamState::Error(err_msg) => {
+            error!("pipewire stream {} error: {err_msg}", stream.node_id());
+            terminate_stream(worker, pending_id, control, err_msg);
+        }
+        StreamState::Unconnected if old != StreamState::Unconnected => {
+            terminate_stream(
+                worker,
+                pending_id,
+                control,
+                "stream disconnected unexpectedly".into(),
+            );
+        }
+        new_state if stream.node_id() != ID_ANY => {
+            let node_id = NodeId(stream.node_id());
+            let Some((responder, autoplay)) =
+                control.borrow_mut().try_promote(&old, &new_state, node_id)
+            else {
+                return;
+            };
+
             let pending = worker.state().borrow_mut().pending_streams.take(pending_id);
             if let Some(PendingStream {
                 listener,
                 stream: stream_rc,
-                playing,
-                failed: false,
+                control,
             }) = pending
             {
-                let node_id = NodeId(stream.node_id());
                 {
                     let mut state = worker.state().borrow_mut();
                     state
                         .graph_mut()
-                        .insert_stream(node_id, stream_rc, listener, playing);
+                        .insert_stream(node_id, stream_rc, listener, control);
                     state.mark_dirty();
                 }
                 if !autoplay {
                     let _ = stream.set_active(false);
                 }
-                worker.respond_synced(responder.clone(), Ok(node_id));
-            }
-        }
-        StreamState::Error(err_msg) => {
-            if !fail_pending_stream(worker, pending_id, responder, err_msg.clone()) {
-                let raw_id = stream.node_id();
-                error!("pipewire stream {raw_id} error: {err_msg}");
-                if let Some(tx) = error_tx.take() {
-                    let _ = tx.send(Err(PipewireError::StreamError(err_msg)));
-                }
-                if raw_id != ID_ANY {
-                    defer_destroy_stream(worker, NodeId(raw_id));
-                }
-            }
-        }
-        StreamState::Unconnected if old != StreamState::Unconnected => {
-            let was_pending = fail_pending_stream(
-                worker,
-                pending_id,
-                responder,
-                "stream disconnected unexpectedly during setup".into(),
-            );
-            if !was_pending && stream.node_id() != ID_ANY {
-                defer_destroy_stream(worker, NodeId(stream.node_id()));
+                worker.respond_synced(responder, Ok(node_id));
             }
         }
         _ => {}
     }
 }
 
-/// Defers removing a promoted stream from [`crate::Graph`] until after
-/// `state_changed` returns, avoiding dropping its listener while executing.
-fn defer_destroy_stream(worker: &Worker, node_id: NodeId) {
-    let worker_ = worker.clone();
-    let _ = worker.sync_barrier(move || {
-        worker_.destroy_stream(node_id);
-    });
-}
-
-/// Sends a setup error once if the stream is still pending and defers dropping
-/// its listener until after `state_changed` returns. Returns `true` if the
-/// stream was still pending.
-fn fail_pending_stream(
+/// Applies the single terminal transition on `control` and defers dropping the
+/// stream listener until after `state_changed` returns.
+fn terminate_stream(
     worker: &Worker,
     pending_id: u64,
-    responder: &Sender<PWResult<NodeId>>,
-    message: String,
-) -> bool {
-    let was_pending = worker
-        .state()
-        .borrow_mut()
-        .pending_streams
-        .mark_failed(pending_id);
-    if !was_pending {
-        return false;
+    control: &RefCell<StreamControl>,
+    err_msg: String,
+) {
+    match control.borrow_mut().terminate(err_msg) {
+        TerminateAction::FailPending { responder, err } => {
+            let _ = responder.send(Err(err));
+            let _ = worker.sync_barrier_with(move |w| {
+                w.state().borrow_mut().pending_streams.remove(pending_id);
+            });
+        }
+        TerminateAction::DestroyActive { node_id } => {
+            let _ = worker.sync_barrier_with(move |w| {
+                w.destroy_stream(node_id);
+            });
+        }
+        TerminateAction::AlreadyTerminated => {}
     }
-
-    let _ = responder.send(Err(PipewireError::StreamCreation(message)));
-
-    let worker_ = worker.clone();
-    let _ = worker.sync_barrier(move || {
-        worker_
-            .state()
-            .borrow_mut()
-            .pending_streams
-            .remove(pending_id);
-    });
-    true
 }
 
 fn process_audio_buffer(
     stream: &Stream,
     audio_source: &mut dyn AudioSource,
     num_channels: u32,
-    playing: &Cell<bool>,
-    stream_finished_tx: &mut Option<Sender<PWResult<()>>>,
+    control: &RefCell<StreamControl>,
 ) {
     let Some(mut buf) = stream.dequeue_buffer() else {
         return;
     };
-    let data = &mut buf.datas_mut()[0];
+    let requested = buf.requested() as usize;
+    let Some(data) = buf.datas_mut().first_mut() else {
+        return;
+    };
     let Some(samples_slice) = data.data() else {
         return;
     };
@@ -457,32 +537,44 @@ fn process_audio_buffer(
     }
 
     let channels = num_channels as usize;
-    let usable_len = (f32_samples_slice.len() / channels) * channels;
+    let max_samples = (f32_samples_slice.len() / channels) * channels;
+    let usable_len = if requested > 0 {
+        max_samples.min(requested.saturating_mul(channels))
+    } else {
+        max_samples
+    };
     let usable_slice = &mut f32_samples_slice[..usable_len];
 
-    if !playing.get() {
+    let written = if !control.borrow().is_playing() {
         usable_slice.fill(0.0);
+        usable_len
     } else {
         match audio_source.read_samples(usable_slice) {
             ReadStatus::Samples(n) => {
-                usable_slice[n..].fill(0.0);
+                let aligned = (n.min(usable_len) / channels) * channels;
+                if aligned > 0 {
+                    aligned
+                } else {
+                    usable_slice.fill(0.0);
+                    usable_len
+                }
             }
             ReadStatus::Underrun => {
                 usable_slice.fill(0.0);
+                usable_len
             }
             ReadStatus::Finished => {
                 usable_slice.fill(0.0);
-                if let Some(tx) = stream_finished_tx.take() {
-                    let _ = tx.send(Ok(()));
-                }
+                control.borrow_mut().finish(Ok(()));
+                usable_len
             }
         }
-    }
+    };
 
     let chunk = data.chunk_mut();
     *chunk.offset_mut() = 0;
     *chunk.stride_mut() = (size_of::<f32>() as u32 * num_channels) as i32;
-    *chunk.size_mut() = (usable_len * size_of::<f32>()) as u32;
+    *chunk.size_mut() = (written * size_of::<f32>()) as u32;
 }
 
 #[cfg(test)]
@@ -581,6 +673,103 @@ mod tests {
         assert!(
             matches!(res, Ok(Err(PipewireError::StreamError(ref msg))) if msg == "simulated runtime error"),
             "expected StreamError, got {res:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a running PipeWire daemon"]
+    fn autoconnect_false_builds_without_deadlocking() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let client = PipewireClient::new_synced("pw-client-test-no-ac").unwrap();
+            let res = client
+                .stream_builder(Box::new(InfiniteSilentSource(AudioSpec::stereo(48_000))))
+                .with_name("pw-client-test-no-ac-stream")
+                .with_autoconnect(false)
+                .with_autoplay(false)
+                .build()
+                .map(|s| s.node_id());
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("autoconnect=false build must not deadlock");
+        assert!(res.is_ok(), "expected valid NodeId, got {res:?}");
+    }
+
+    #[test]
+    #[ignore = "requires a running PipeWire daemon"]
+    fn runtime_disconnect_reports_stream_error_not_worker_disconnected() {
+        let client = PipewireClient::new_synced("pw-client-test-unconn").unwrap();
+        let stream = client
+            .stream_builder(Box::new(InfiniteSilentSource(AudioSpec::stereo(48_000))))
+            .with_name("pw-client-test-unconn-stream")
+            .with_autoconnect(true)
+            .with_autoplay(true)
+            .build()
+            .unwrap();
+
+        let node_id = stream.node_id();
+        client
+            .call(move |w, tx| {
+                let s = w.graph().get_stream(node_id).cloned().unwrap();
+                s.disconnect().unwrap();
+                let _ = tx.send(());
+            })
+            .unwrap();
+
+        let res = stream.wait_until_finished();
+        assert!(
+            matches!(res, Err(PipewireError::StreamError(_))),
+            "expected StreamError on runtime disconnect, got {res:?}"
+        );
+        assert!(client.sync().is_ok(), "worker thread must remain alive");
+    }
+
+    #[test]
+    #[ignore = "requires a running PipeWire daemon"]
+    fn short_clip_finishes_near_actual_duration_without_maxsize_padding() {
+        use std::time::Instant;
+
+        struct FiniteSilentSource {
+            spec: AudioSpec,
+            remaining: usize,
+        }
+        impl AudioSource for FiniteSilentSource {
+            fn audio_spec(&self) -> &AudioSpec {
+                &self.spec
+            }
+            fn read_samples(&mut self, buf: &mut [f32]) -> ReadStatus {
+                if self.remaining == 0 {
+                    return ReadStatus::Finished;
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(0.0);
+                self.remaining -= n;
+                ReadStatus::Samples(n)
+            }
+        }
+
+        let client = PipewireClient::new_synced("pw-client-test-quantum").unwrap();
+        let stream = client
+            .stream_builder(Box::new(FiniteSilentSource {
+                spec: AudioSpec::stereo(48_000),
+                remaining: 48 * 50 * 2, // 50 ms
+            }))
+            .with_name("pw-client-test-quantum-stream")
+            .with_autoconnect(true)
+            .with_autoplay(false)
+            .build()
+            .unwrap();
+
+        let start = Instant::now();
+        stream.play();
+        stream.wait_until_finished().unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "50ms clip padded unnecessarily: took {elapsed:?}"
         );
     }
 }

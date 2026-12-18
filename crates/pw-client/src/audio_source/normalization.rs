@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ebur128::{EbuR128, Mode};
@@ -28,6 +29,8 @@ pub const DEFAULT_MAX_GAIN_DB: f32 = 36.0;
 const CACHE_FILE_NAME: &str = "loudness_v1.json";
 const DEFAULT_APP_CACHE_DIR: &str = "pw-client";
 
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, thiserror::Error)]
 pub enum NormalizationError {
     #[error(transparent)]
@@ -38,17 +41,18 @@ pub enum NormalizationError {
     Meter(#[from] ebur128::Error),
     #[error("could not determine default cache directory (neither XDG_CACHE_HOME nor HOME is set)")]
     CacheDirUnavailable,
+    #[error("invalid normalization parameter `{name}`: {value} (must be finite)")]
+    InvalidParameter { name: &'static str, value: f32 },
 }
 
-/// Configuration for loudness normalization and soft-knee limiting.
+/// Validated configuration for loudness normalization and soft-knee limiting.
+///
+/// Guarantees all parameters are finite (`!is_nan() && !is_infinite()`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormalizationConfig {
-    /// Target integrated loudness in LUFS (typically negative, e.g. `-14.0`).
-    pub target_lufs: f32,
-    /// Soft-knee limiter threshold in dBFS (samples at or below this are strictly linear).
-    pub limiter_threshold_dbfs: f32,
-    /// Maximum gain boost in dB applied to very quiet signals.
-    pub max_gain_db: f32,
+    target_lufs: f32,
+    limiter_threshold_dbfs: f32,
+    max_gain_db: f32,
 }
 
 impl Default for NormalizationConfig {
@@ -61,27 +65,71 @@ impl Default for NormalizationConfig {
     }
 }
 
+fn require_finite(name: &'static str, value: f32) -> Result<f32, NormalizationError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(NormalizationError::InvalidParameter { name, value })
+    }
+}
+
 impl NormalizationConfig {
-    pub fn new(target_lufs: f32) -> Self {
-        Self {
-            target_lufs,
+    pub fn try_new(target_lufs: f32) -> Result<Self, NormalizationError> {
+        Ok(Self {
+            target_lufs: require_finite("target_lufs", target_lufs)?,
             ..Self::default()
-        }
+        })
     }
 
-    pub fn with_target_lufs(mut self, target_lufs: f32) -> Self {
-        self.target_lufs = target_lufs;
-        self
+    /// Creates a validated `NormalizationConfig`, panicking if `target_lufs` is not finite.
+    pub fn new(target_lufs: f32) -> Self {
+        Self::try_new(target_lufs)
+            .unwrap_or_else(|err| panic!("invalid NormalizationConfig: {err}"))
     }
 
-    pub fn with_limiter_threshold_dbfs(mut self, threshold_dbfs: f32) -> Self {
-        self.limiter_threshold_dbfs = threshold_dbfs;
-        self
+    pub fn try_with_target_lufs(mut self, target_lufs: f32) -> Result<Self, NormalizationError> {
+        self.target_lufs = require_finite("target_lufs", target_lufs)?;
+        Ok(self)
     }
 
-    pub fn with_max_gain_db(mut self, max_gain_db: f32) -> Self {
-        self.max_gain_db = max_gain_db;
-        self
+    pub fn with_target_lufs(self, target_lufs: f32) -> Self {
+        self.try_with_target_lufs(target_lufs)
+            .unwrap_or_else(|err| panic!("invalid NormalizationConfig: {err}"))
+    }
+
+    pub fn try_with_limiter_threshold_dbfs(
+        mut self,
+        threshold_dbfs: f32,
+    ) -> Result<Self, NormalizationError> {
+        self.limiter_threshold_dbfs = require_finite("limiter_threshold_dbfs", threshold_dbfs)?;
+        Ok(self)
+    }
+
+    pub fn with_limiter_threshold_dbfs(self, threshold_dbfs: f32) -> Self {
+        self.try_with_limiter_threshold_dbfs(threshold_dbfs)
+            .unwrap_or_else(|err| panic!("invalid NormalizationConfig: {err}"))
+    }
+
+    pub fn try_with_max_gain_db(mut self, max_gain_db: f32) -> Result<Self, NormalizationError> {
+        self.max_gain_db = require_finite("max_gain_db", max_gain_db)?;
+        Ok(self)
+    }
+
+    pub fn with_max_gain_db(self, max_gain_db: f32) -> Self {
+        self.try_with_max_gain_db(max_gain_db)
+            .unwrap_or_else(|err| panic!("invalid NormalizationConfig: {err}"))
+    }
+
+    pub fn target_lufs(self) -> f32 {
+        self.target_lufs
+    }
+
+    pub fn limiter_threshold_dbfs(self) -> f32 {
+        self.limiter_threshold_dbfs
+    }
+
+    pub fn max_gain_db(self) -> f32 {
+        self.max_gain_db
     }
 
     fn limiter_threshold_linear(self) -> f32 {
@@ -191,19 +239,40 @@ impl FileLoudnessCache {
         self.entries.is_empty()
     }
 
-    fn persist(&self) -> io::Result<()> {
+    fn persist(&mut self) -> io::Result<()> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
 
+        // Acquire an OS-level exclusive lock on a sibling `.lock` file so concurrent
+        // threads and processes serialize read-merge-write without lost updates.
+        let mut lock_name = OsString::from(self.path.as_os_str());
+        lock_name.push(".lock");
+        let lock_file = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_name)?;
+        lock_file.lock()?;
+
+        if let Ok(bytes) = fs::read(&self.path)
+            && let Ok(mut on_disk) =
+                serde_json::from_slice::<HashMap<String, LoudnessMeasurement>>(&bytes)
+        {
+            on_disk.extend(self.entries.iter().map(|(k, v)| (k.clone(), *v)));
+            self.entries = on_disk;
+        }
+
         let payload = serde_json::to_vec_pretty(&self.entries).map_err(|err| {
             io::Error::other(format!("failed to serialize loudness cache: {err}"))
         })?;
 
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_name = OsString::from(self.path.as_os_str());
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp_path = PathBuf::from(tmp_name);
 
         fs::write(&tmp_path, payload)?;
@@ -271,10 +340,20 @@ pub struct GainAudioSource<S> {
 
 impl<S: AudioSource> GainAudioSource<S> {
     pub fn new(inner: S, gain: f32, limiter_threshold_dbfs: f32) -> Self {
+        let gain = if gain.is_finite() && gain >= 0.0 {
+            gain
+        } else {
+            1.0
+        };
+        let limiter_threshold = if limiter_threshold_dbfs.is_nan() {
+            1.0
+        } else {
+            db_to_linear(limiter_threshold_dbfs).clamp(0.0, 1.0)
+        };
         Self {
             inner,
             gain,
-            limiter_threshold: db_to_linear(limiter_threshold_dbfs).clamp(0.0, 1.0),
+            limiter_threshold,
         }
     }
 
@@ -548,6 +627,11 @@ pub fn analyze_media_source(
 
         sample_buf.resize(num_samples, 0.0);
         decoded.copy_to_slice_interleaved(&mut sample_buf);
+        for s in &mut sample_buf {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
 
         meter.add_frames_f32(&sample_buf)?;
         for &s in &sample_buf {
@@ -612,6 +696,10 @@ fn db_to_linear(db: f32) -> f32 {
 /// smoothly bounded within `[-1.0, 1.0]` above `threshold`.
 #[inline]
 fn soft_limit(x: f32, threshold: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+
     let abs_x = x.abs();
     if abs_x <= threshold {
         return x;
@@ -859,6 +947,106 @@ mod tests {
         fs::write(&cache_path, b"{not valid json!!!").unwrap();
         let corrupted = FileLoudnessCache::open(&cache_path);
         assert!(corrupted.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_finite_config_and_sanitizes_nan_samples() {
+        assert!(NormalizationConfig::try_new(f32::NAN).is_err());
+        assert!(NormalizationConfig::try_new(f32::INFINITY).is_err());
+        assert!(NormalizationConfig::try_new(f32::NEG_INFINITY).is_err());
+        assert!(
+            NormalizationConfig::default()
+                .try_with_max_gain_db(f32::NAN)
+                .is_err()
+        );
+        assert!(
+            NormalizationConfig::default()
+                .try_with_limiter_threshold_dbfs(f32::NAN)
+                .is_err()
+        );
+
+        assert_eq!(soft_limit(f32::NAN, 0.9), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY, 0.9), 0.0);
+
+        struct OneShot(AudioSpec, bool);
+        impl AudioSource for OneShot {
+            fn audio_spec(&self) -> &AudioSpec {
+                &self.0
+            }
+            fn read_samples(&mut self, buf: &mut [f32]) -> ReadStatus {
+                if self.1 {
+                    return ReadStatus::Finished;
+                }
+                self.1 = true;
+                buf.fill(0.25);
+                buf[0] = f32::NAN;
+                ReadStatus::Samples(buf.len())
+            }
+        }
+        let mut src =
+            GainAudioSource::new(OneShot(AudioSpec::stereo(48_000), false), 1.0, f32::NAN);
+        let mut out = [0.0f32; 4];
+        assert_eq!(src.read_samples(&mut out), ReadStatus::Samples(4));
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.25);
+
+        // Float WAV containing a NaN sample must not poison RMS measurement.
+        let mut wav = synth_wav_f32(48_000, 1, 4_800, 1_000.0, 0.1);
+        wav[44..48].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut hint = Hint::new();
+        hint.with_extension("wav");
+        let measured = analyze_media_source(Box::new(io::Cursor::new(wav)), hint).unwrap();
+        assert!(measured.rms_dbfs.is_some());
+    }
+
+    #[test]
+    fn file_cache_concurrent_writes_preserve_all_entries_without_corruption() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = unique_temp_dir("concurrent-cache");
+        let cache_path = dir.join("loudness.json");
+
+        let threads = 6;
+        let iters = 25;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let barrier = Arc::clone(&barrier);
+                let cache_path = cache_path.clone();
+                thread::spawn(move || {
+                    let mut cache = FileLoudnessCache::open(&cache_path);
+                    barrier.wait();
+                    for i in 0..iters {
+                        cache
+                            .insert(
+                                format!("t{tid}-k{i}"),
+                                LoudnessMeasurement {
+                                    integrated_lufs: Some(-14.0),
+                                    rms_dbfs: Some(-17.0),
+                                    sample_peak: 0.5,
+                                },
+                            )
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let reloaded = FileLoudnessCache::open(&cache_path);
+        assert_eq!(reloaded.len(), threads * iters);
+        for tid in 0..threads {
+            for i in 0..iters {
+                assert!(reloaded.get(&format!("t{tid}-k{i}")).is_some());
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

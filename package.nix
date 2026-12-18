@@ -20,4 +20,11 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     pipewire
   ];
+
+  cargoTestFlags = [ "--workspace" ];
+
+  meta = {
+    mainProgram = "hijacker";
+    platforms = lib.platforms.linux;
+  };
 }

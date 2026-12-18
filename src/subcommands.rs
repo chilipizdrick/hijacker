@@ -74,7 +74,8 @@ fn open_audio_source(
         None => FileLoudnessCache::for_app("hijacker")
             .context("failed to determine loudness cache path")?,
     };
-    let config = NormalizationConfig::new(args.normalization_level);
+    let config = NormalizationConfig::try_new(args.normalization_level)
+        .context("invalid normalization configuration")?;
     let stream = NormalizedAudioFileStream::from_file_with_cache(
         &args.file_path,
         buffer_size,
@@ -92,7 +93,7 @@ fn open_audio_source(
         "created normalized audio source (cache_hit={}, cache={}, target={:.1} LUFS, measured={:?}, gain={:+.2} dB)",
         stream.cache_hit(),
         cache.path().display(),
-        config.target_lufs,
+        config.target_lufs(),
         stream.measurement(),
         stream.gain_db(),
     );
@@ -105,14 +106,9 @@ fn open_audio_source(
 pub fn clever_play(client: &PipewireClient, mut args: PlayArgs) -> anyhow::Result<()> {
     let snapshot = client.snapshot()?;
 
-    let has_configured_source = args.source_node_name.as_deref().is_some_and(|name| {
-        snapshot
-            .filter_nodes_by_name(name)
-            .into_iter()
-            .any(NodeModel::is_audio_source)
-    });
-
-    if has_configured_source {
+    if args.source_node_name.is_some()
+        && resolve_reference_source(&snapshot, args.source_node_name.as_deref()).is_ok()
+    {
         debug!("playing with configured audio source as reference");
     } else {
         args.source_node_name = None;
@@ -166,30 +162,29 @@ fn resolve_reference_source<'a>(
     snapshot: &'a Models,
     requested_source: Option<&'a str>,
 ) -> anyhow::Result<&'a NodeModel> {
-    let source_name = match requested_source {
-        Some(name) => name,
-        None => default_audio_source_name(snapshot)?,
-    };
-    debug!("selected source node name: {source_name}");
+    if let Some(name) = requested_source {
+        debug!("selected source node name: {name}");
+        return resolve_node(
+            snapshot,
+            name,
+            |n| n.is_audio_source() || n.media_class.is_none(),
+            "audio source",
+        );
+    }
 
-    resolve_node(
-        snapshot,
-        source_name,
-        |n| n.is_audio_source() || n.media_class.is_none(),
-        "audio source",
-    )
-}
-
-fn default_audio_source_name(snapshot: &Models) -> anyhow::Result<&str> {
     let meta = snapshot
         .default_meta
         .as_ref()
         .ok_or_else(|| anyhow!("pipewire default metadata is not available"))?;
+    if meta.default_audio_source.is_none() && meta.default_configured_audio_source.is_none() {
+        return Err(anyhow!(
+            "pipewire metadata does not contain a default audio source"
+        ));
+    }
 
-    meta.default_configured_audio_source
-        .as_deref()
-        .or(meta.default_audio_source.as_deref())
-        .ok_or_else(|| anyhow!("pipewire metadata does not contain a default audio source"))
+    snapshot
+        .effective_default_audio_source()
+        .ok_or_else(|| anyhow!("could not find an active default audio source in PipeWire graph"))
 }
 
 /// Resolves a node by numeric ID first, then by name/description with role disambiguation.
@@ -218,4 +213,62 @@ fn resolve_node<'a>(
                 "found node(s) matching `{identifier}`, but none matches the expected role: {expected_role}"
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use pw_client::{DefaultMetadataModel, MediaClass};
+
+    use super::*;
+
+    fn node(id: u32, name: &str, media_class: Option<MediaClass>) -> NodeModel {
+        NodeModel {
+            id: NodeId(id),
+            name: name.into(),
+            description: None,
+            media_class,
+            app_name: None,
+            pid: None,
+        }
+    }
+
+    #[test]
+    fn resolves_active_default_source_over_stale_configured_source() {
+        let mut snapshot = Models::default();
+        snapshot.nodes.insert(
+            NodeId(10),
+            node(10, "builtin-mic", Some(MediaClass::AudioSource)),
+        );
+        snapshot.default_meta = Some(DefaultMetadataModel {
+            default_audio_source: Some("builtin-mic".into()),
+            default_configured_audio_source: Some("unplugged-usb-mic".into()),
+            ..Default::default()
+        });
+
+        let resolved = resolve_reference_source(&snapshot, None).unwrap();
+        assert_eq!(resolved.id, NodeId(10));
+    }
+
+    #[test]
+    fn resolves_numeric_id_and_unclassified_nodes_consistently() {
+        let mut snapshot = Models::default();
+        snapshot.nodes.insert(
+            NodeId(42),
+            node(42, "my-mic", Some(MediaClass::AudioSource)),
+        );
+        snapshot
+            .nodes
+            .insert(NodeId(43), node(43, "ee_filter", None));
+
+        assert_eq!(
+            resolve_reference_source(&snapshot, Some("42")).unwrap().id,
+            NodeId(42)
+        );
+        assert_eq!(
+            resolve_reference_source(&snapshot, Some("ee_filter"))
+                .unwrap()
+                .id,
+            NodeId(43)
+        );
+    }
 }

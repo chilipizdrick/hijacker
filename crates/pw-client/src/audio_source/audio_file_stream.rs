@@ -44,9 +44,39 @@ pub enum AudioSourceError {
 }
 
 #[derive(Debug)]
+struct FrameRingConsumer {
+    consumer: Consumer<f32>,
+    channels: usize,
+}
+
+impl FrameRingConsumer {
+    fn read_frames(&mut self, buf: &mut [f32]) -> ReadStatus {
+        // Acquire-load abandonment BEFORE reading slots so observing `true`
+        // guarantees all prior producer writes are visible via Release/Acquire.
+        let abandoned = self.consumer.is_abandoned();
+        let available = (self.consumer.slots() / self.channels) * self.channels;
+        if available == 0 {
+            return if abandoned {
+                ReadStatus::Finished
+            } else {
+                ReadStatus::Underrun
+            };
+        }
+
+        let to_read = available.min((buf.len() / self.channels) * self.channels);
+        if to_read == 0 {
+            return ReadStatus::Samples(0);
+        }
+
+        let (filled, _) = self.consumer.pop_partial_slice(&mut buf[..to_read]);
+        ReadStatus::Samples(filled.len())
+    }
+}
+
+#[derive(Debug)]
 pub struct AudioFileStream {
     audio_spec: AudioSpec,
-    consumer: Option<Consumer<f32>>,
+    consumer: Option<FrameRingConsumer>,
     decoder_thread: Thread,
 }
 
@@ -117,7 +147,10 @@ impl AudioFileStream {
 
         Ok(Self {
             audio_spec,
-            consumer: Some(consumer),
+            consumer: Some(FrameRingConsumer {
+                consumer,
+                channels: channel_count as usize,
+            }),
             decoder_thread,
         })
     }
@@ -169,27 +202,9 @@ impl AudioSource for AudioFileStream {
     }
 
     fn read_samples(&mut self, buf: &mut [f32]) -> ReadStatus {
-        let Some(consumer) = self.consumer.as_mut() else {
-            return ReadStatus::Finished;
-        };
-
-        let channels = self.audio_spec.channels() as usize;
-        let max_frame_samples = (buf.len() / channels) * channels;
-        if max_frame_samples == 0 {
-            return ReadStatus::Samples(0);
-        }
-
-        let available_frame_samples = (consumer.slots() / channels) * channels;
-        let to_read = available_frame_samples.min(max_frame_samples);
-        if to_read > 0 {
-            let (filled, _) = consumer.pop_partial_slice(&mut buf[..to_read]);
-            return ReadStatus::Samples(filled.len());
-        }
-
-        if consumer.is_abandoned() {
-            ReadStatus::Finished
-        } else {
-            ReadStatus::Underrun
+        match self.consumer.as_mut() {
+            Some(consumer) => consumer.read_frames(buf),
+            None => ReadStatus::Finished,
         }
     }
 }
@@ -380,6 +395,11 @@ fn spawn_decoder_thread(
                 let num_samples = decoded.frames() * decoded_channels;
                 sample_buf.resize(num_samples, 0.0);
                 decoded.copy_to_slice_interleaved(&mut sample_buf);
+                for s in &mut sample_buf {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
 
                 if !push_frames_to_ring_buffer(
                     &mut producer,
@@ -490,5 +510,30 @@ mod tests {
             ChannelLayout::Unpositioned(4)
         );
         assert!(ChannelLayout::try_from(&Channels::None).is_err());
+    }
+
+    #[test]
+    fn frame_ring_consumer_drains_all_samples_after_abandon_and_finishes_on_tiny_buf() {
+        let (mut producer, consumer) = RingBuffer::new(4);
+        let (pushed, _) = producer.push_partial_slice(&[0.25, -0.25, 0.5, -0.5]);
+        assert_eq!(pushed.len(), 4);
+        drop(producer);
+
+        let mut reader = FrameRingConsumer {
+            consumer,
+            channels: 2,
+        };
+
+        // Tiny buffer (< 1 frame) returns Samples(0) while data remains.
+        let mut tiny = [0.0f32; 1];
+        assert_eq!(reader.read_frames(&mut tiny), ReadStatus::Samples(0));
+
+        // Drain all 4 samples even though producer is already abandoned.
+        let mut buf = [0.0f32; 8];
+        assert_eq!(reader.read_frames(&mut buf), ReadStatus::Samples(4));
+        assert_eq!(&buf[..4], &[0.25, -0.25, 0.5, -0.5]);
+
+        // After draining, even a tiny buffer (< 1 frame) reports Finished.
+        assert_eq!(reader.read_frames(&mut tiny), ReadStatus::Finished);
     }
 }

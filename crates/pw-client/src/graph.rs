@@ -1,6 +1,6 @@
 use std::{
-    cell::{Cell, Ref, RefCell},
-    collections::HashMap,
+    cell::{Ref, RefCell},
+    collections::{HashMap, HashSet},
     fmt::Display,
     rc::Rc,
     str::FromStr,
@@ -21,6 +21,8 @@ use pipewire::{
     types::ObjectType,
 };
 use serde::Deserialize;
+
+use crate::stream::StreamControl;
 
 /// Signal returned by [`Graph`] mutation methods indicating whether an
 /// asynchronous PipeWire request (such as `registry.bind`) was sent to the
@@ -99,9 +101,15 @@ impl Graph {
         self.proxies.owned_links.insert(id, link);
     }
 
-    /// Drops a client-created non-lingering link proxy, if present.
-    pub(crate) fn remove_owned_link(&mut self, id: LinkId) -> bool {
-        self.proxies.owned_links.remove(&id).is_some()
+    /// Drops owned non-lingering link proxies in `link_ids` (which destroys them
+    /// on the server automatically) and returns only the remaining external or
+    /// lingering link IDs that require `registry.destroy_global`.
+    pub(crate) fn take_external_links_to_destroy(&mut self, link_ids: &[LinkId]) -> Vec<LinkId> {
+        link_ids
+            .iter()
+            .copied()
+            .filter(|&id| self.proxies.owned_links.remove(&id).is_none())
+            .collect()
     }
 
     pub fn default_metadata_proxy(&self) -> Option<&Metadata> {
@@ -114,12 +122,12 @@ impl Graph {
         node_id: NodeId,
         stream: StreamRc,
         listener: StreamListener<()>,
-        playing: Rc<Cell<bool>>,
+        control: Rc<RefCell<StreamControl>>,
     ) {
         self.listeners.streams.remove(&node_id);
         self.proxies
             .streams
-            .insert(node_id, StreamEntry { stream, playing });
+            .insert(node_id, StreamEntry { stream, control });
         self.listeners.streams.insert(node_id, listener);
     }
 
@@ -129,7 +137,7 @@ impl Graph {
 
     pub(crate) fn set_stream_playing(&self, node_id: NodeId, playing: bool) -> Option<StreamRc> {
         let entry = self.proxies.streams.get(&node_id)?;
-        entry.playing.set(playing);
+        entry.control.borrow().set_playing(playing);
         Some(entry.stream.clone())
     }
 
@@ -374,6 +382,9 @@ impl Graph {
     fn remove_node(&mut self, id: NodeId) {
         self.listeners.nodes.remove(&id);
         self.proxies.nodes.remove(&id);
+        if let Some(entry) = self.proxies.streams.get(&id) {
+            entry.control.borrow_mut().on_node_removed();
+        }
         self.listeners.streams.remove(&id);
         self.proxies.streams.remove(&id);
         self.models.borrow_mut().nodes.remove(&id);
@@ -504,11 +515,65 @@ impl Models {
 
         matches
     }
+
+    /// Like [`Self::match_ports`], but excludes port pairs that already have an
+    /// active link between `src` and `dst`, making node linking idempotent.
+    pub fn missing_port_pairs(&self, src: NodeId, dst: NodeId) -> Vec<(PortId, PortId)> {
+        let existing: HashSet<_> = self
+            .links_between(src, dst)
+            .into_iter()
+            .map(|l| (l.output_port, l.input_port))
+            .collect();
+        self.match_ports(src, dst)
+            .into_iter()
+            .filter(|pair| !existing.contains(pair))
+            .collect()
+    }
+
+    /// Resolves the active default audio source from PipeWire metadata,
+    /// preferring `default.audio.source` over persisted `default.configured.audio.source`
+    /// and verifying that the referenced node currently exists in the graph.
+    pub fn effective_default_audio_source(&self) -> Option<&NodeModel> {
+        let meta = self.default_meta.as_ref()?;
+        self.resolve_default_node(
+            [
+                meta.default_audio_source.as_deref(),
+                meta.default_configured_audio_source.as_deref(),
+            ],
+            |n| n.is_audio_source() || n.media_class.is_none(),
+        )
+    }
+
+    /// Resolves the active default audio sink from PipeWire metadata,
+    /// preferring `default.audio.sink` over persisted `default.configured.audio.sink`
+    /// and verifying that the referenced node currently exists in the graph.
+    pub fn effective_default_audio_sink(&self) -> Option<&NodeModel> {
+        let meta = self.default_meta.as_ref()?;
+        self.resolve_default_node(
+            [
+                meta.default_audio_sink.as_deref(),
+                meta.default_configured_audio_sink.as_deref(),
+            ],
+            |n| n.is_audio_sink() || n.media_class.is_none(),
+        )
+    }
+
+    fn resolve_default_node(
+        &self,
+        candidates: [Option<&str>; 2],
+        role_matcher: impl Fn(&NodeModel) -> bool,
+    ) -> Option<&NodeModel> {
+        candidates.into_iter().flatten().find_map(|name| {
+            self.filter_nodes_by_name(name)
+                .into_iter()
+                .find(|n| role_matcher(n))
+        })
+    }
 }
 
 struct StreamEntry {
     stream: StreamRc,
-    playing: Rc<Cell<bool>>,
+    control: Rc<RefCell<StreamControl>>,
 }
 
 #[derive(Default)]
@@ -919,5 +984,73 @@ mod tests {
             is_control: true,
         };
         assert!(!control.is_audio());
+    }
+
+    #[test]
+    fn missing_port_pairs_excludes_existing_links() {
+        let mut models = Models::default();
+        models
+            .ports
+            .insert(PortId(10), audio_port(10, 1, Direction::Out, Some("FL")));
+        models
+            .ports
+            .insert(PortId(11), audio_port(11, 1, Direction::Out, Some("FR")));
+        models
+            .ports
+            .insert(PortId(20), audio_port(20, 2, Direction::In, Some("FL")));
+        models
+            .ports
+            .insert(PortId(21), audio_port(21, 2, Direction::In, Some("FR")));
+        models.links.insert(
+            LinkId(100),
+            LinkModel {
+                id: LinkId(100),
+                output_node: NodeId(1),
+                output_port: PortId(10),
+                input_node: NodeId(2),
+                input_port: PortId(20),
+            },
+        );
+
+        assert_eq!(
+            models.missing_port_pairs(NodeId(1), NodeId(2)),
+            vec![(PortId(11), PortId(21))]
+        );
+    }
+
+    #[test]
+    fn effective_default_prefers_active_and_verifies_existence() {
+        let mut models = Models::default();
+        models.nodes.insert(
+            NodeId(1),
+            NodeModel {
+                id: NodeId(1),
+                name: "active-mic".into(),
+                description: None,
+                media_class: Some(MediaClass::AudioSource),
+                app_name: None,
+                pid: None,
+            },
+        );
+        models.default_meta = Some(DefaultMetadataModel {
+            default_audio_source: Some("active-mic".into()),
+            default_configured_audio_source: Some("unplugged-mic".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            models.effective_default_audio_source().map(|n| n.id),
+            Some(NodeId(1))
+        );
+
+        // Falls back to configured source when active default is absent/stale.
+        models.default_meta = Some(DefaultMetadataModel {
+            default_audio_source: Some("gone-mic".into()),
+            default_configured_audio_source: Some("active-mic".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            models.effective_default_audio_source().map(|n| n.id),
+            Some(NodeId(1))
+        );
     }
 }

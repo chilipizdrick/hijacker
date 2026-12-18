@@ -51,6 +51,7 @@ pub struct PlayArgs {
         long = "normalization-level",
         default_value_t = DEFAULT_NORMALIZATION_LEVEL,
         allow_hyphen_values = true,
+        value_parser = parse_finite_f32,
     )]
     pub normalization_level: f32,
 
@@ -61,6 +62,13 @@ pub struct PlayArgs {
     /// Custom path to the loudness cache file (defaults to $XDG_CACHE_HOME/hijacker/loudness_v1.json).
     #[arg(long = "cache-path")]
     pub cache_path: Option<PathBuf>,
+}
+
+fn parse_finite_f32(s: &str) -> Result<f32, String> {
+    s.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("invalid finite number: `{s}`"))
 }
 
 #[cfg(test)]
@@ -102,6 +110,16 @@ mod tests {
                 assert_eq!(args.cache_path, None);
             }
             _ => panic!("expected Play subcommand"),
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_normalization_levels() {
+        for bad in ["NaN", "inf", "-inf"] {
+            assert!(
+                CliArgs::try_parse_from(["hijacker", "play", "clip.wav", "-n", bad]).is_err(),
+                "expected `{bad}` to be rejected"
+            );
         }
     }
 }

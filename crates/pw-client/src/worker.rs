@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, Ref, RefCell},
     io,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Once,
         mpsc::{Receiver, Sender},
@@ -65,6 +65,27 @@ pub struct Worker {
     state: SharedWorkerState,
 }
 
+/// Non-owning handle to [`Worker`] for SPA listeners stored inside [`WorkerState`],
+/// preventing `Rc` reference cycles back to `WorkerState`.
+#[derive(Clone)]
+pub(crate) struct WeakWorker {
+    mainloop: MainLoopRc,
+    core: CoreRc,
+    registry: RegistryRc,
+    state: Weak<RefCell<WorkerState>>,
+}
+
+impl WeakWorker {
+    pub(crate) fn upgrade(&self) -> Option<Worker> {
+        Some(Worker {
+            mainloop: self.mainloop.clone(),
+            core: self.core.clone(),
+            registry: self.registry.clone(),
+            state: self.state.upgrade()?,
+        })
+    }
+}
+
 impl Worker {
     pub(crate) fn new(client_name: String) -> Result<Self, pipewire::Error> {
         PW_INIT.call_once(pipewire::init);
@@ -106,6 +127,19 @@ impl Worker {
         let _ = ready_tx.send(Ok(()));
 
         self.mainloop.run();
+
+        // Drop all graph proxies, stream listeners, and pending sync callbacks
+        // outside the RefMut borrow so callers unblock immediately on worker exit.
+        let _ = std::mem::take(&mut *self.state.borrow_mut());
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakWorker {
+        WeakWorker {
+            mainloop: self.mainloop.clone(),
+            core: self.core.clone(),
+            registry: self.registry.clone(),
+            state: Rc::downgrade(&self.state),
+        }
     }
 
     pub(crate) fn quit(&self) {
@@ -155,6 +189,13 @@ impl Worker {
     /// Issues a single `core.sync(0)` round-trip and invokes `callback` when
     /// the matching `core::done` event arrives.
     pub fn sync_barrier(&self, callback: impl FnOnce() + 'static) -> Result<(), pipewire::Error> {
+        self.sync_barrier_with(move |_| callback())
+    }
+
+    pub(crate) fn sync_barrier_with(
+        &self,
+        callback: impl FnOnce(&Worker) + 'static,
+    ) -> Result<(), pipewire::Error> {
         self.state
             .borrow_mut()
             .sync_engine
@@ -177,40 +218,50 @@ impl Worker {
     /// Repeatedly issues `core.sync(0)` until a full PipeWire round-trip completes
     /// without binding new proxies or marking worker state dirty, then runs `on_done`.
     pub fn sync_until_settled(&self, on_done: impl FnOnce(PWResult<()>) + 'static) {
+        self.sync_until_settled_with(move |_, res| on_done(res));
+    }
+
+    pub(crate) fn sync_until_settled_with(
+        &self,
+        on_done: impl FnOnce(&Worker, PWResult<()>) + 'static,
+    ) {
         let gen_before = self.state.borrow().sync_engine.generation();
         let seq = match self.core.sync(0) {
             Ok(seq) => seq,
             Err(err) => {
-                on_done(Err(PipewireError::Core(err)));
+                on_done(self, Err(PipewireError::Core(err)));
                 return;
             }
         };
 
-        let self_ = self.clone();
         self.state
             .borrow_mut()
             .sync_engine
-            .register_sync_callback(seq, move || {
-                let settled = self_.state.borrow().sync_engine.generation() == gen_before;
+            .register_sync_callback(seq, move |w| {
+                let settled = w.state.borrow().sync_engine.generation() == gen_before;
                 if !settled {
-                    self_.sync_until_settled(on_done);
+                    w.sync_until_settled_with(on_done);
                 } else {
-                    on_done(Ok(()));
+                    on_done(w, Ok(()));
                 }
             });
     }
 
     fn setup_core_listener(&self) -> core::Listener {
-        let state = Rc::clone(&self.state);
+        let self_ = self.clone();
         let mainloop = self.mainloop.clone();
         self.core
             .add_listener_local()
             .done(move |id, seq| {
                 // Bind `cb` in a separate statement so `RefMut<WorkerState>` is
-                // dropped before invoking `cb()`, which may re-borrow `state`.
-                let cb = state.borrow_mut().sync_engine.take_done_callback(id, seq);
+                // dropped before invoking `cb(&self_)`, which may re-borrow `state`.
+                let cb = self_
+                    .state
+                    .borrow_mut()
+                    .sync_engine
+                    .take_done_callback(id, seq);
                 if let Some(cb) = cb {
-                    cb();
+                    cb(&self_);
                 }
             })
             .error(move |id, seq, res, message| {
@@ -257,7 +308,7 @@ impl Worker {
         linger: bool,
         responder: Sender<PWResult<LinkId>>,
     ) {
-        self.create_links_batch(vec![(out_port, in_port)], linger, move |res| {
+        self.create_links_batch(&[(out_port, in_port)], linger, move |res| {
             let res = res.and_then(|mut ids| {
                 ids.pop()
                     .ok_or_else(|| PipewireError::LinkCreation("link was not created".into()))
@@ -285,8 +336,13 @@ impl Worker {
         linger: bool,
         on_done: impl FnOnce(PWResult<Vec<LinkId>>) + 'static,
     ) {
-        let pairs = self.state.borrow().graph.models().match_ports(src, dst);
-        self.create_links_batch(pairs, linger, on_done);
+        let pairs = self
+            .state
+            .borrow()
+            .graph
+            .models()
+            .missing_port_pairs(src, dst);
+        self.create_links_batch(&pairs, linger, on_done);
     }
 
     fn links_between_ids(&self, src: NodeId, dst: NodeId) -> Vec<LinkId> {
@@ -302,7 +358,7 @@ impl Worker {
 
     fn create_links_batch(
         &self,
-        pairs: Vec<(PortId, PortId)>,
+        pairs: &[(PortId, PortId)],
         linger: bool,
         on_done: impl FnOnce(PWResult<Vec<LinkId>>) + 'static,
     ) {
@@ -369,8 +425,7 @@ impl Worker {
 
         self.state.borrow_mut().mark_dirty();
 
-        let self_ = self.clone();
-        self.sync_until_settled(move |sync_res| {
+        self.sync_until_settled_with(move |w, sync_res| {
             let mut created = Vec::with_capacity(pending.len());
             let mut proxies_to_own = Vec::new();
             let mut first_err: Option<PipewireError> = create_err.or(sync_res.err());
@@ -404,10 +459,10 @@ impl Worker {
                 // Lingering links that already bound must be explicitly rolled back.
                 if linger && !created.is_empty() {
                     for link_id in created {
-                        let _ = self_.registry.destroy_global(link_id.0);
+                        let _ = w.registry.destroy_global(link_id.0);
                     }
-                    self_.state.borrow_mut().mark_dirty();
-                    self_.sync_until_settled(move |_| on_done(Err(err)));
+                    w.state.borrow_mut().mark_dirty();
+                    w.sync_until_settled(move |_| on_done(Err(err)));
                 } else {
                     on_done(Err(err));
                 }
@@ -415,7 +470,7 @@ impl Worker {
             }
 
             if !proxies_to_own.is_empty() {
-                let mut state = self_.state.borrow_mut();
+                let mut state = w.state.borrow_mut();
                 for (link_id, proxy) in proxies_to_own {
                     state.graph.insert_owned_link(link_id, proxy);
                 }
@@ -467,14 +522,13 @@ impl Worker {
     }
 
     fn destroy_links_batch(&self, link_ids: &[LinkId]) -> PWResult<()> {
-        {
-            let mut state = self.state.borrow_mut();
-            for &link_id in link_ids {
-                state.graph.remove_owned_link(link_id);
-            }
-        }
+        let external = self
+            .state
+            .borrow_mut()
+            .graph
+            .take_external_links_to_destroy(link_ids);
 
-        for &link_id in link_ids {
+        for link_id in external {
             self.registry
                 .destroy_global(link_id.0)
                 .into_result()
@@ -568,7 +622,7 @@ mod tests {
         let res: PWResult<Vec<LinkId>> = client
             .call(move |w, tx| {
                 w.create_links_batch(
-                    vec![(out_port, in_port), (PortId(999_999), PortId(999_998))],
+                    &[(out_port, in_port), (PortId(999_999), PortId(999_998))],
                     true,
                     move |r| {
                         let _ = tx.send(r);
@@ -614,5 +668,64 @@ mod tests {
             })
             .unwrap();
         assert!(global_count > 0);
+    }
+
+    #[test]
+    #[ignore = "requires a running PipeWire daemon"]
+    fn pending_sync_callback_drops_on_client_drop_without_cycle_leak() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let client = PipewireClient::new_synced("pw-client-test-no-leak").unwrap();
+            let flag = DropFlag(Arc::clone(&dropped));
+            client
+                .post(move |w| {
+                    w.sync_until_settled(move |_| {
+                        let _keep = flag;
+                    });
+                })
+                .unwrap();
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "pending sync callback leaked due to Rc reference cycle"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a running PipeWire daemon"]
+    fn link_nodes_is_idempotent_on_already_linked_ports() {
+        let client = PipewireClient::new_synced("pw-client-test-idempotent-link").unwrap();
+        let stream = client
+            .stream_builder(Box::new(SilentSource(AudioSpec::stereo(48_000))))
+            .with_name("pw-client-test-idempotent-stream")
+            .with_autoconnect(true)
+            .with_autoplay(false)
+            .build()
+            .unwrap();
+
+        let snap = client.snapshot().unwrap();
+        let sink_id = snap
+            .downstream_links(stream.node_id())
+            .into_iter()
+            .next()
+            .expect("autoconnected stream should have downstream link")
+            .input_node;
+
+        let created = client
+            .link_nodes(stream.node_id(), sink_id, false)
+            .expect("re-linking already linked nodes must succeed idempotently");
+        assert!(created.is_empty());
     }
 }
