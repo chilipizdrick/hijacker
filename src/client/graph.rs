@@ -15,7 +15,6 @@ use pipewire::{
     node::{Node, NodeChangeMask, NodeListener},
     port::{Port, PortChangeMask, PortListener},
     properties::PropertiesBox,
-    proxy::ProxyT,
     registry::{GlobalObject, Registry},
     spa::utils::{Direction as SpaDirection, dict::DictRef},
     stream::{StreamListener, StreamRc},
@@ -33,20 +32,13 @@ pub enum GraphSyncStatus {
     Settled,
     /// One or more asynchronous PipeWire requests were issued (e.g. a proxy was
     /// bound and its listener registered). Callers should schedule or re-arm a
-    /// `core.sync` round-trip covering at least `generation`.
-    SyncNeeded { generation: u64 },
+    /// `core.sync` round-trip.
+    SyncNeeded,
 }
 
 impl GraphSyncStatus {
     pub fn needs_sync(self) -> bool {
-        matches!(self, Self::SyncNeeded { .. })
-    }
-
-    pub fn generation(self) -> Option<u64> {
-        match self {
-            Self::Settled => None,
-            Self::SyncNeeded { generation } => Some(generation),
-        }
+        matches!(self, Self::SyncNeeded)
     }
 }
 
@@ -57,14 +49,13 @@ impl GraphSyncStatus {
 /// live PipeWire events.
 ///
 /// Synchronization itself is owned externally (e.g. by `SyncEngine`); whenever
-/// `Graph` issues an asynchronous PipeWire request, it advances its monotonic
-/// `generation` counter and signals [`GraphSyncStatus::SyncNeeded`].
+/// `Graph` issues an asynchronous PipeWire request, it signals
+/// [`GraphSyncStatus::SyncNeeded`].
 #[derive(Default)]
 pub struct Graph {
     global_objects: HashMap<u32, GlobalObject<PropertiesBox>>,
     models: Rc<RefCell<Models>>,
     default_meta_id: Option<u32>,
-    generation: u64,
     // Listeners MUST be declared before proxies so Rust drops them first,
     // removing SPA hooks before the underlying proxies are destroyed.
     listeners: Listeners,
@@ -74,18 +65,6 @@ pub struct Graph {
 impl Graph {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Returns the monotonic generation counter incremented every time this
-    /// graph issues an asynchronous PipeWire request (such as `registry.bind`).
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn sync_needed_status(&self) -> GraphSyncStatus {
-        GraphSyncStatus::SyncNeeded {
-            generation: self.generation,
-        }
     }
 
     /// Borrows the current live [`Models`] on the PipeWire main-loop thread.
@@ -157,8 +136,8 @@ impl Graph {
 
     /// Handles a `registry::global` event, logging any proxy binding error.
     ///
-    /// Returns [`GraphSyncStatus::SyncNeeded`] with the new graph generation
-    /// when a proxy was bound and its listener registered.
+    /// Returns [`GraphSyncStatus::SyncNeeded`] when a proxy was bound and its
+    /// listener registered.
     pub fn on_global_added(
         &mut self,
         registry: &Registry,
@@ -193,23 +172,13 @@ impl Graph {
         }
     }
 
-    fn bind_global<T: ProxyT>(
-        &mut self,
-        registry: &Registry,
-        obj: &GlobalObject<&DictRef>,
-    ) -> Result<T, pipewire::Error> {
-        let proxy = registry.bind(obj)?;
-        self.generation = self.generation.wrapping_add(1);
-        Ok(proxy)
-    }
-
     fn bind_node(
         &mut self,
         registry: &Registry,
         obj: &GlobalObject<&DictRef>,
     ) -> Result<GraphSyncStatus, pipewire::Error> {
         let id = NodeId(obj.id);
-        let proxy: Node = self.bind_global(registry, obj)?;
+        let proxy: Node = registry.bind(obj)?;
 
         if let Some(props) = obj.props {
             let node = NodeModel::from_props(id, props);
@@ -233,7 +202,7 @@ impl Graph {
         self.proxies.nodes.insert(id, proxy);
         self.listeners.nodes.insert(id, listener);
 
-        Ok(self.sync_needed_status())
+        Ok(GraphSyncStatus::SyncNeeded)
     }
 
     fn bind_port(
@@ -242,7 +211,7 @@ impl Graph {
         obj: &GlobalObject<&DictRef>,
     ) -> Result<GraphSyncStatus, pipewire::Error> {
         let id = PortId(obj.id);
-        let proxy: Port = self.bind_global(registry, obj)?;
+        let proxy: Port = registry.bind(obj)?;
 
         if let Some(props) = obj.props
             && let Some(port) = PortModel::from_global_props(id, props)
@@ -279,7 +248,7 @@ impl Graph {
         self.proxies.ports.insert(id, proxy);
         self.listeners.ports.insert(id, listener);
 
-        Ok(self.sync_needed_status())
+        Ok(GraphSyncStatus::SyncNeeded)
     }
 
     fn bind_link(
@@ -288,7 +257,7 @@ impl Graph {
         obj: &GlobalObject<&DictRef>,
     ) -> Result<GraphSyncStatus, pipewire::Error> {
         let id = LinkId(obj.id);
-        let proxy: Link = self.bind_global(registry, obj)?;
+        let proxy: Link = registry.bind(obj)?;
 
         if let Some(props) = obj.props
             && let Some(link) = LinkModel::from_props(id, props)
@@ -309,7 +278,7 @@ impl Graph {
         self.proxies.links.insert(id, proxy);
         self.listeners.links.insert(id, listener);
 
-        Ok(self.sync_needed_status())
+        Ok(GraphSyncStatus::SyncNeeded)
     }
 
     fn bind_metadata(
@@ -322,7 +291,7 @@ impl Graph {
             return Ok(GraphSyncStatus::Settled);
         }
 
-        let proxy: Metadata = self.bind_global(registry, obj)?;
+        let proxy: Metadata = registry.bind(obj)?;
 
         self.listeners.default_meta = None;
         self.proxies.default_meta = None;
@@ -370,9 +339,7 @@ impl Graph {
         self.proxies.default_meta = Some(proxy);
         self.listeners.default_meta = Some(listener);
 
-        Ok(GraphSyncStatus::SyncNeeded {
-            generation: self.generation,
-        })
+        Ok(GraphSyncStatus::SyncNeeded)
     }
 
     pub fn on_global_removed(&mut self, id: u32) {
