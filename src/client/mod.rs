@@ -166,45 +166,17 @@ impl WorkerState {
 
 type SharedWorkerState = Rc<RefCell<WorkerState>>;
 
-pub type ExecuteFn = Box<dyn FnOnce(&mut WorkerState, &CoreRc) + Send>;
-
-pub enum Command {
-    Sync(Sender<PWResult<()>>),
-    GetSnapshot(Sender<ModelSnapshot>),
-    CreateStream {
-        config: StreamConfig,
-        source: Box<dyn AudioSource>,
-        finish_tx: Sender<()>,
-        responder: Sender<PWResult<NodeId>>,
-    },
-    SetStreamState {
-        node_id: NodeId,
-        playing: bool,
-    },
-    DestroyStream(NodeId),
-    CreateLink {
-        out_port: PortId,
-        in_port: PortId,
-        linger: bool,
-        responder: Sender<PWResult<LinkId>>,
-    },
-    DestroyLink {
-        link_id: LinkId,
-        responder: Sender<PWResult<()>>,
-    },
-    Execute(ExecuteFn),
-    Shutdown,
-}
+pub type WorkerTask = Box<dyn FnOnce(&Worker) + Send>;
 
 #[derive(Clone)]
 pub struct PipewireClient {
-    pub command_tx: pipewire::channel::Sender<Command>,
+    pub task_tx: pipewire::channel::Sender<WorkerTask>,
     pub _worker: Arc<JoinHandle<()>>,
 }
 
 impl PipewireClient {
     pub fn new(client_name: impl Into<String>) -> PWResult<Self> {
-        let (cmd_tx, cmd_rx) = pipewire::channel::channel::<Command>();
+        let (task_tx, task_rx) = pipewire::channel::channel::<WorkerTask>();
         let (ready_tx, ready_rx) = mpsc::channel();
 
         let client_name = client_name.into();
@@ -218,7 +190,7 @@ impl PipewireClient {
                         return;
                     }
                 };
-                worker.run(cmd_rx, ready_tx);
+                worker.run(task_rx, ready_tx);
             })
             .map_err(PipewireError::ThreadSpawn)?;
 
@@ -227,7 +199,7 @@ impl PipewireClient {
             .expect("pipewire worker thread panicked during startup")?;
 
         Ok(Self {
-            command_tx: cmd_tx,
+            task_tx,
             _worker: Arc::new(handle),
         })
     }
@@ -238,39 +210,41 @@ impl PipewireClient {
         Ok(client)
     }
 
+    /// Dispatches a fire-and-forget callback onto the PipeWire worker thread.
+    pub fn post(&self, task: impl FnOnce(&Worker) + Send + 'static) {
+        let _ = self.task_tx.send(Box::new(task));
+    }
+
+    /// Runs `task` on the PipeWire worker thread and blocks until it sends `T`
+    /// on the provided responder channel.
+    pub fn call<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(&Worker, Sender<T>) + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        self.task_tx
+            .send(Box::new(move |worker| task(worker, tx)))
+            .map_err(|_| ())
+            .expect("pipewire worker thread is dead");
+        rx.recv().expect("pipewire worker terminated unexpectedly")
+    }
+
     /// Blocks until all currently registered object proxies and their listeners
     /// have finished syncing with the PipeWire server.
     pub fn sync(&self) -> PWResult<()> {
-        self.send_cmd(Command::Sync)
-    }
-
-    pub fn send_cmd<T>(
-        &self,
-        make_cmd: impl FnOnce(Sender<PWResult<T>>) -> Command,
-    ) -> PWResult<T> {
-        let (tx, rx) = mpsc::channel();
-        self.command_tx
-            .send(make_cmd(tx))
-            .map_err(|_| ())
-            .expect("pipewire worker thread is dead");
-        rx.recv().expect("pipewire worker terminated unexpectedly")
+        self.call(|w, tx| w.sync_until_settled(tx))
     }
 
     pub fn snapshot(&self) -> ModelSnapshot {
-        let (tx, rx) = mpsc::channel();
-        self.command_tx
-            .send(Command::GetSnapshot(tx))
-            .map_err(|_| ())
-            .expect("pipewire worker thread is dead");
-        rx.recv().expect("pipewire worker terminated unexpectedly")
+        self.call(|w, tx| {
+            let _ = tx.send(w.state.borrow().snapshot.clone());
+        })
     }
 
     pub fn link_ports(&self, out_port: PortId, in_port: PortId, linger: bool) -> PWResult<LinkId> {
-        self.send_cmd(|responder| Command::CreateLink {
-            out_port,
-            in_port,
-            linger,
-            responder,
+        self.call(move |w, tx| {
+            let res = w.handle_create_link(out_port, in_port, linger);
+            w.respond_synced(tx, res);
         })
     }
 
@@ -288,7 +262,10 @@ impl PipewireClient {
     }
 
     pub fn destroy_link(&self, link_id: LinkId) -> PWResult<()> {
-        self.send_cmd(|responder| Command::DestroyLink { link_id, responder })
+        self.call(move |w, tx| {
+            let res = w.handle_destroy_link(link_id);
+            w.respond_synced(tx, res);
+        })
     }
 
     pub fn unlink_nodes(&self, src: NodeId, dst: NodeId) -> PWResult<usize> {
@@ -334,18 +311,31 @@ impl PipewireClient {
         StreamBuilder::new(self, source)
     }
 
+    pub(crate) fn create_stream(
+        &self,
+        config: StreamConfig,
+        source: Box<dyn AudioSource>,
+        finish_tx: Sender<()>,
+    ) -> PWResult<NodeId> {
+        self.call(move |w, responder| {
+            if let Err(err) = w.handle_create_stream(config, source, finish_tx, responder.clone()) {
+                let _ = responder.send(Err(err));
+            }
+        })
+    }
+
     pub fn execute<F>(&self, f: F)
     where
         F: FnOnce(&mut WorkerState, &CoreRc) + Send + 'static,
     {
-        let _ = self.command_tx.send(Command::Execute(Box::new(f)));
+        self.post(move |w| f(&mut w.state.borrow_mut(), &w.core));
     }
 }
 
 impl Drop for PipewireClient {
     fn drop(&mut self) {
         if Arc::strong_count(&self._worker) == 1 {
-            let _ = self.command_tx.send(Command::Shutdown);
+            self.post(|w| w.mainloop.quit());
         }
     }
 }
@@ -378,51 +368,26 @@ impl Worker {
         })
     }
 
-    fn run(self, cmd_rx: channel::Receiver<Command>, ready_tx: Sender<PWResult<()>>) {
+    fn run(self, task_rx: channel::Receiver<WorkerTask>, ready_tx: Sender<PWResult<()>>) {
         let _reg_listener = self.setup_registry_listener();
         let _core_listener = self.setup_core_listener();
 
         let self_ = self.clone();
-        let _cmd_listener = cmd_rx.attach(self.mainloop.loop_(), move |cmd| match cmd {
-            Command::Sync(responder) => self_.sync_until_settled(responder),
-            Command::GetSnapshot(responder) => {
-                let snap = self_.state.borrow().snapshot.clone();
-                let _ = responder.send(snap);
-            }
-            Command::SetStreamState { node_id, playing } => {
-                if let Some(stream) = self_.state.borrow().active_streams.get(&node_id) {
-                    let _ = stream.set_active(playing);
-                }
-            }
-            Command::DestroyStream(node_id) => {
-                self_.state.borrow_mut().active_streams.remove(&node_id);
-            }
-            Command::CreateLink {
-                out_port,
-                in_port,
-                linger,
-                responder,
-            } => self_.handle_create_link(out_port, in_port, linger, responder),
-            Command::DestroyLink { link_id, responder } => {
-                self_.handle_destroy_link(link_id, responder)
-            }
-            Command::Execute(func) => {
-                func(&mut self_.state.borrow_mut(), &self_.core);
-            }
-            Command::CreateStream {
-                config,
-                source,
-                finish_tx,
-                responder,
-            } => {
-                self_.handle_create_stream(config, source, finish_tx, responder);
-            }
-            Command::Shutdown => self_.mainloop.quit(),
-        });
+        let _task_listener = task_rx.attach(self.mainloop.loop_(), move |task| task(&self_));
 
         let _ = ready_tx.send(Ok(()));
 
         self.mainloop.run();
+    }
+
+    pub(crate) fn set_stream_state(&self, node_id: NodeId, playing: bool) {
+        if let Some(stream) = self.state.borrow().active_streams.get(&node_id) {
+            let _ = stream.set_active(playing);
+        }
+    }
+
+    pub(crate) fn destroy_stream(&self, node_id: NodeId) {
+        self.state.borrow_mut().active_streams.remove(&node_id);
     }
 
     fn sync_barrier(&self, callback: impl FnOnce() + 'static) -> Result<(), pipewire::Error> {
@@ -432,8 +397,19 @@ impl Worker {
             .sync_barrier(&self.core, callback)
     }
 
-    /// Performs core.sync(0) and if the sync was successfull, sends value to the caller thread.
-    /// If sync was unsuccessfull sends the value anyway.
+    /// Sends `Err(err)` immediately, or waits for a `core.sync(0)` barrier
+    /// before sending `Ok(value)` on `responder`.
+    fn respond_synced<T: 'static>(&self, responder: Sender<PWResult<T>>, res: PWResult<T>) {
+        match res {
+            Ok(value) => self.sync_barrier_and_respond(responder, value),
+            Err(err) => {
+                let _ = responder.send(Err(err));
+            }
+        }
+    }
+
+    /// Performs `core.sync(0)` and sends `Ok(value)` to `responder` once the
+    /// sync completes, or `Err(PipewireError::Core(err))` if scheduling sync fails.
     fn sync_barrier_and_respond<T: 'static>(&self, responder: Sender<PWResult<T>>, value: T) {
         let responder_ = responder.clone();
 
@@ -701,25 +677,17 @@ impl Worker {
         out_port: PortId,
         in_port: PortId,
         linger: bool,
-        responder: Sender<PWResult<LinkId>>,
-    ) {
+    ) -> PWResult<LinkId> {
         let props = properties! {
             "link.output.port" => out_port.0.to_string(),
             "link.input.port" => in_port.0.to_string(),
             "object.linger" => if linger { "1" } else { "0" },
         };
 
-        let link_proxy_res = self
+        let link_proxy = self
             .core
             .create_object::<pipewire::link::Link>("link-factory", &props)
-            .map_err(|e| PipewireError::LinkCreation(e.to_string()));
-        let link_proxy = match link_proxy_res {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = responder.send(Err(err));
-                return;
-            }
-        };
+            .map_err(|e| PipewireError::LinkCreation(e.to_string()))?;
 
         let link_id = LinkId(link_proxy.upcast_ref().id());
         self.state
@@ -727,22 +695,18 @@ impl Worker {
             .active_links
             .insert(link_id, link_proxy);
 
-        self.sync_barrier_and_respond(responder, link_id);
+        Ok(link_id)
     }
 
-    fn handle_destroy_link(&self, link_id: LinkId, responder: Sender<PWResult<()>>) {
+    fn handle_destroy_link(&self, link_id: LinkId) -> PWResult<()> {
         self.state.borrow_mut().active_links.remove(&link_id);
 
-        if self
-            .registry
+        self.registry
             .destroy_global(link_id.0)
             .into_result()
-            .is_err()
-        {
-            let _ = responder.send(Err(PipewireError::LinkDestruction));
-        }
+            .map_err(|_| PipewireError::LinkDestruction)?;
 
-        self.sync_barrier_and_respond(responder, ());
+        Ok(())
     }
 
     fn handle_create_stream(
@@ -751,7 +715,7 @@ impl Worker {
         mut audio_source: Box<dyn AudioSource>,
         stream_finished_tx: Sender<()>,
         responder: Sender<PWResult<NodeId>>,
-    ) {
+    ) -> PWResult<()> {
         let num_channels = audio_source.audio_info().channels();
         let stream_props = properties! {
             *pipewire::keys::MEDIA_TYPE => "Audio",
@@ -760,13 +724,8 @@ impl Worker {
             *pipewire::keys::AUDIO_CHANNELS => num_channels.to_string(),
         };
 
-        let stream = match StreamRc::new(self.core.clone(), &config.name, stream_props) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = responder.send(Err(PipewireError::StreamCreation(e.to_string())));
-                return;
-            }
-        };
+        let stream = StreamRc::new(self.core.clone(), &config.name, stream_props)
+            .map_err(|e| PipewireError::StreamCreation(e.to_string()))?;
 
         let mut flags = StreamFlags::MAP_BUFFERS;
         if config.autoconnect {
@@ -780,33 +739,22 @@ impl Worker {
         };
 
         let serializer =
-            match PodSerializer::serialize(io::Cursor::new(Vec::new()), &pod::Value::Object(obj)) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = responder.send(Err(PipewireError::StreamCreation(e.to_string())));
-                    return;
-                }
-            };
+            PodSerializer::serialize(io::Cursor::new(Vec::new()), &pod::Value::Object(obj))
+                .map_err(|e| PipewireError::StreamCreation(e.to_string()))?;
 
         let values = serializer.0.into_inner();
-        let Some(pod_buf) = Pod::from_bytes(&values) else {
-            let _ = responder.send(Err(PipewireError::StreamCreation(
-                "failed to parse POD buffer".into(),
-            )));
-            return;
-        };
+        let pod_buf = Pod::from_bytes(&values)
+            .ok_or_else(|| PipewireError::StreamCreation("failed to parse POD buffer".into()))?;
         let mut params = [pod_buf];
 
-        if let Err(e) = stream.connect(spa::utils::Direction::Output, None, flags, &mut params) {
-            let _ = responder.send(Err(PipewireError::StreamCreation(e.to_string())));
-            return;
-        }
+        stream
+            .connect(spa::utils::Direction::Output, None, flags, &mut params)
+            .map_err(|e| PipewireError::StreamCreation(e.to_string()))?;
 
-        let responder_ = responder.clone();
         let stream_ = stream.clone();
         let self_ = self.clone();
 
-        let listener = match stream
+        let listener = stream
             .add_local_listener()
             .state_changed(move |stream, _, old, new| match new {
                 StreamState::Streaming if old == StreamState::Paused => {
@@ -817,14 +765,13 @@ impl Worker {
                         .active_streams
                         .insert(node_id, stream_.clone());
 
-                    self_.sync_barrier_and_respond(responder_.clone(), node_id);
+                    self_.sync_barrier_and_respond(responder.clone(), node_id);
                 }
                 StreamState::Error(err_msg) => {
-                    let _ =
-                        responder_.send(Err(PipewireError::StreamCreation(err_msg.to_string())));
+                    let _ = responder.send(Err(PipewireError::StreamCreation(err_msg.to_string())));
                 }
                 StreamState::Unconnected => {
-                    let _ = responder_.send(Err(PipewireError::StreamCreation(
+                    let _ = responder.send(Err(PipewireError::StreamCreation(
                         "stream disconnected unexpectedly during setup".into(),
                     )));
                 }
@@ -864,15 +811,9 @@ impl Worker {
                 *chunk.size_mut() = samples_slice_len as u32;
             })
             .register()
-        {
-            Ok(l) => l,
-            Err(err) => {
-                let _ = responder.send(Err(PipewireError::StreamCreation(format!(
-                    "failed to register stream listener: {err}"
-                ))));
-                return;
-            }
-        };
+            .map_err(|err| {
+                PipewireError::StreamCreation(format!("failed to register stream listener: {err}"))
+            })?;
 
         self.state
             .borrow_mut()
@@ -880,6 +821,7 @@ impl Worker {
             .push(listener);
 
         let _ = self.core.sync(0);
+        Ok(())
     }
 }
 

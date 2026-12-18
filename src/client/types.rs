@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     audio_source::AudioSource,
-    client::{Command, PWResult, PipewireClient},
+    client::{PWResult, PipewireClient, WorkerTask},
 };
 
 macro_rules! id_type {
@@ -250,16 +250,11 @@ impl<'a> StreamBuilder<'a> {
         let config = self.config;
         let autoplay = config.autoplay;
 
-        let node_id = self.client.send_cmd(|responder| Command::CreateStream {
-            config,
-            source: self.source,
-            finish_tx,
-            responder,
-        })?;
+        let node_id = self.client.create_stream(config, self.source, finish_tx)?;
 
         let stream = ManagedStream {
             node_id,
-            command_tx: self.client.command_tx.clone(),
+            task_tx: self.client.task_tx.clone(),
             finish_rx,
         };
 
@@ -273,7 +268,7 @@ impl<'a> StreamBuilder<'a> {
 
 pub struct ManagedStream {
     node_id: NodeId,
-    command_tx: pipewire::channel::Sender<Command>,
+    task_tx: pipewire::channel::Sender<WorkerTask>,
     finish_rx: Receiver<()>,
 }
 
@@ -285,17 +280,17 @@ impl ManagedStream {
     pub fn play_audio(&self, audio_source: Box<dyn AudioSource>) {}
 
     pub fn play(&self) {
-        let _ = self.command_tx.send(Command::SetStreamState {
-            node_id: self.node_id,
-            playing: true,
-        });
+        let node_id = self.node_id;
+        let _ = self
+            .task_tx
+            .send(Box::new(move |w| w.set_stream_state(node_id, true)));
     }
 
     pub fn pause(&self) {
-        let _ = self.command_tx.send(Command::SetStreamState {
-            node_id: self.node_id,
-            playing: false,
-        });
+        let node_id = self.node_id;
+        let _ = self
+            .task_tx
+            .send(Box::new(move |w| w.set_stream_state(node_id, false)));
     }
 
     pub fn wait_until_finished(&self) {
@@ -305,6 +300,9 @@ impl ManagedStream {
 
 impl Drop for ManagedStream {
     fn drop(&mut self) {
-        let _ = self.command_tx.send(Command::DestroyStream(self.node_id));
+        let node_id = self.node_id;
+        let _ = self
+            .task_tx
+            .send(Box::new(move |w| w.destroy_stream(node_id)));
     }
 }
