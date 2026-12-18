@@ -118,6 +118,17 @@ impl Graph {
         self.proxies.links.get(&id)
     }
 
+    /// Stores a client-created non-lingering link proxy so it stays alive on
+    /// the PipeWire server until destroyed or removed.
+    pub fn insert_owned_link(&mut self, id: LinkId, link: Link) {
+        self.proxies.owned_links.insert(id, link);
+    }
+
+    /// Drops a client-created non-lingering link proxy, if present.
+    pub fn remove_owned_link(&mut self, id: LinkId) -> bool {
+        self.proxies.owned_links.remove(&id).is_some()
+    }
+
     pub fn default_metadata_proxy(&self) -> Option<&Metadata> {
         self.proxies.default_meta.as_ref()
     }
@@ -405,6 +416,7 @@ impl Graph {
     fn remove_link(&mut self, id: LinkId) {
         self.listeners.links.remove(&id);
         self.proxies.links.remove(&id);
+        self.proxies.owned_links.remove(&id);
         self.models.borrow_mut().links.remove(&id);
     }
 
@@ -510,6 +522,7 @@ struct Proxies {
     nodes: HashMap<NodeId, Node>,
     ports: HashMap<PortId, Port>,
     links: HashMap<LinkId, Link>,
+    owned_links: HashMap<LinkId, Link>,
     default_meta: Option<Metadata>,
     streams: HashMap<NodeId, StreamRc>,
 }
@@ -759,91 +772,91 @@ pub(crate) fn parse_named_entry(object: &str) -> Option<String> {
         .map(|entry| entry.name)
 }
 
-// #[cfg(test)]
-// mod tests {
-//     use super::*;
-//
-//     #[test]
-//     fn id_display_formats_inner_u32() {
-//         assert_eq!(NodeId(42).to_string(), "42");
-//         assert_eq!(PortId(7).to_string(), "7");
-//         assert_eq!(LinkId(99).to_string(), "99");
-//     }
-//
-//     #[test]
-//     fn parse_named_entry_handles_standard_and_edge_cases() {
-//         assert_eq!(
-//             parse_named_entry(r#"{"name":"alsa_output.pci-0000_00_1f.3.analog-stereo"}"#),
-//             Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into())
-//         );
-//         assert_eq!(
-//             parse_named_entry("{\n  \"name\": \"bluez_output.AA:BB:CC:DD:EE:FF.1\"\n}"),
-//             Some("bluez_output.AA:BB:CC:DD:EE:FF.1".into())
-//         );
-//         assert_eq!(
-//             parse_named_entry(r#"{"id": 12, "name": "mic \"usb\""}"#),
-//             Some("mic \"usb\"".into())
-//         );
-//         assert_eq!(parse_named_entry(r#"{"other": "val"}"#), None);
-//         assert_eq!(parse_named_entry("{}"), None);
-//         assert_eq!(parse_named_entry(""), None);
-//     }
-//
-//     #[test]
-//     fn direction_conversions() {
-//         assert_eq!(Direction::from_str("in"), Ok(Direction::In));
-//         assert_eq!(Direction::from_str("out"), Ok(Direction::Out));
-//         assert_eq!(Direction::from_str("control"), Err(()));
-//         assert_eq!(Direction::try_from(SpaDirection::Input), Ok(Direction::In));
-//         assert_eq!(
-//             Direction::try_from(SpaDirection::Output),
-//             Ok(Direction::Out)
-//         );
-//     }
-//
-//     #[test]
-//     fn models_match_ports_by_channel_and_fallback() {
-//         let mut models = Models::default();
-//         models.ports.insert(
-//             PortId(10),
-//             PortModel {
-//                 id: PortId(10),
-//                 node_id: NodeId(1),
-//                 direction: Direction::Out,
-//                 channel: "FL".into(),
-//             },
-//         );
-//         models.ports.insert(
-//             PortId(11),
-//             PortModel {
-//                 id: PortId(11),
-//                 node_id: NodeId(1),
-//                 direction: Direction::Out,
-//                 channel: "FR".into(),
-//             },
-//         );
-//         models.ports.insert(
-//             PortId(20),
-//             PortModel {
-//                 id: PortId(20),
-//                 node_id: NodeId(2),
-//                 direction: Direction::In,
-//                 channel: "FR".into(),
-//             },
-//         );
-//         models.ports.insert(
-//             PortId(21),
-//             PortModel {
-//                 id: PortId(21),
-//                 node_id: NodeId(2),
-//                 direction: Direction::In,
-//                 channel: "FL".into(),
-//             },
-//         );
-//
-//         assert_eq!(
-//             models.match_ports(NodeId(1), NodeId(2)),
-//             vec![(PortId(10), PortId(21)), (PortId(11), PortId(20))]
-//         );
-//     }
-// }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_display_formats_inner_u32() {
+        assert_eq!(NodeId(42).to_string(), "42");
+        assert_eq!(PortId(7).to_string(), "7");
+        assert_eq!(LinkId(99).to_string(), "99");
+    }
+
+    #[test]
+    fn parse_named_entry_handles_standard_and_edge_cases() {
+        assert_eq!(
+            parse_named_entry(r#"{"name":"alsa_output.pci-0000_00_1f.3.analog-stereo"}"#),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into())
+        );
+        assert_eq!(
+            parse_named_entry("{\n  \"name\": \"bluez_output.AA:BB:CC:DD:EE:FF.1\"\n}"),
+            Some("bluez_output.AA:BB:CC:DD:EE:FF.1".into())
+        );
+        assert_eq!(
+            parse_named_entry(r#"{"id": 12, "name": "mic \"usb\""}"#),
+            Some("mic \"usb\"".into())
+        );
+        assert_eq!(parse_named_entry(r#"{"other": "val"}"#), None);
+        assert_eq!(parse_named_entry("{}"), None);
+        assert_eq!(parse_named_entry(""), None);
+    }
+
+    #[test]
+    fn direction_conversions() {
+        assert_eq!(Direction::from_str("in"), Ok(Direction::In));
+        assert_eq!(Direction::from_str("out"), Ok(Direction::Out));
+        assert_eq!(Direction::from_str("control"), Err(()));
+        assert_eq!(Direction::try_from(SpaDirection::Input), Ok(Direction::In));
+        assert_eq!(
+            Direction::try_from(SpaDirection::Output),
+            Ok(Direction::Out)
+        );
+    }
+
+    #[test]
+    fn models_match_ports_by_channel_and_fallback() {
+        let mut models = Models::default();
+        models.ports.insert(
+            PortId(10),
+            PortModel {
+                id: PortId(10),
+                node_id: NodeId(1),
+                direction: Direction::Out,
+                channel: "FL".into(),
+            },
+        );
+        models.ports.insert(
+            PortId(11),
+            PortModel {
+                id: PortId(11),
+                node_id: NodeId(1),
+                direction: Direction::Out,
+                channel: "FR".into(),
+            },
+        );
+        models.ports.insert(
+            PortId(20),
+            PortModel {
+                id: PortId(20),
+                node_id: NodeId(2),
+                direction: Direction::In,
+                channel: "FR".into(),
+            },
+        );
+        models.ports.insert(
+            PortId(21),
+            PortModel {
+                id: PortId(21),
+                node_id: NodeId(2),
+                direction: Direction::In,
+                channel: "FL".into(),
+            },
+        );
+
+        assert_eq!(
+            models.match_ports(NodeId(1), NodeId(2)),
+            vec![(PortId(10), PortId(21)), (PortId(11), PortId(20))]
+        );
+    }
+}

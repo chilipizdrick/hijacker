@@ -1,13 +1,12 @@
 pub mod graph;
-pub mod types;
+// pub mod types;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io;
 use std::mem::size_of;
 use std::rc::Rc;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
@@ -16,8 +15,7 @@ use log::error;
 use pipewire::context::ContextRc;
 use pipewire::core::{self, Core, CoreRc, PW_ID_CORE};
 use pipewire::main_loop::MainLoopRc;
-use pipewire::metadata::MetadataListener;
-use pipewire::properties::{PropertiesBox, properties};
+use pipewire::properties::properties;
 use pipewire::proxy::ProxyT;
 use pipewire::registry::{self, GlobalObject, RegistryRc};
 use pipewire::spa::pod::serialize::PodSerializer;
@@ -26,15 +24,14 @@ use pipewire::spa::sys::{SPA_PARAM_EnumFormat, SPA_TYPE_OBJECT_Format};
 use pipewire::spa::utils::dict::DictRef;
 use pipewire::spa::utils::result::AsyncSeq;
 use pipewire::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
-use pipewire::types::ObjectType;
 use pipewire::{channel, spa};
 
 use crate::audio_source::AudioSource;
-use graph::{GraphSyncStatus, parse_named_entry};
-use types::{
-    DefaultMetadata, Direction, LinkId, LinkModel, LinkToggleResult, MediaClass, ModelSnapshot,
-    NodeId, NodeModel, PortId, PortModel, StreamBuilder, StreamConfig,
+pub use graph::{
+    DefaultMetadataModel, Direction, Graph, GraphSyncStatus, LinkId, LinkModel, MediaClass, Models,
+    NodeId, NodeModel, PortId, PortModel,
 };
+pub use types::{LinkToggleResult, ManagedStream, StreamBuilder, StreamConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipewireError {
@@ -52,23 +49,27 @@ pub enum PipewireError {
 
 pub type PWResult<T> = std::result::Result<T, PipewireError>;
 
+/// Holds a stream and its listener until PipeWire assigns a `NodeId` and the
+/// stream can be moved into [`Graph`].
+struct PendingStream {
+    // Listener MUST be declared before stream so Rust drops it first.
+    listener: StreamListener<()>,
+    stream: StreamRc,
+}
+
 #[derive(Default)]
 pub struct WorkerState {
-    snapshot: ModelSnapshot,
-    sync: SyncEngine,
-    active_streams: HashMap<NodeId, StreamRc>,        // -
-    active_stream_listeners: Vec<StreamListener<()>>, // -
-    active_links: HashMap<LinkId, pipewire::link::Link>, // -
-    global_objects: HashMap<u32, GlobalObject<PropertiesBox>>, // -
-    _default_metadata_proxy: Option<pipewire::metadata::Metadata>, // -
-    _default_metadata_listener: Option<MetadataListener>, // -
+    graph: Graph,
+    sync_engine: SyncEngine,
+    pending_streams: HashMap<u64, PendingStream>,
+    next_pending_stream_id: u64,
 }
 
 pub type SyncCallback = Box<dyn FnOnce()>;
 
 /// Tracks PipeWire `core.sync(0)` round-trips and dirty generations inside
 /// [`WorkerState`], allowing `Worker` to settle across dynamic proxy bindings
-/// signaled by [`graph::Graph`].
+/// signaled by [`Graph`].
 #[derive(Default)]
 pub struct SyncEngine {
     pending_sync_callbacks: HashMap<i32, SyncCallback>,
@@ -100,7 +101,7 @@ impl SyncEngine {
         self.sync_generation
     }
 
-    /// Consumes a [`GraphSyncStatus`] returned by [`graph::Graph`] and advances
+    /// Consumes a [`GraphSyncStatus`] returned by [`Graph`] and advances
     /// the sync generation if an asynchronous PipeWire request was issued.
     pub fn record_graph_sync(&mut self, status: GraphSyncStatus) -> Option<u64> {
         match status {
@@ -149,18 +150,32 @@ impl SyncEngine {
 }
 
 impl WorkerState {
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn graph_mut(&mut self) -> &mut Graph {
+        &mut self.graph
+    }
+
     pub fn sync(&self) -> &SyncEngine {
-        &self.sync
+        &self.sync_engine
     }
 
     pub fn sync_mut(&mut self) -> &mut SyncEngine {
-        &mut self.sync
+        &mut self.sync_engine
     }
 
     /// Marks that an asynchronous PipeWire request (such as binding a proxy or
     /// querying params) was issued and must be waited on by the next sync barrier.
     pub fn mark_dirty(&mut self) {
-        self.sync.mark_dirty();
+        self.sync_engine.mark_dirty();
+    }
+
+    fn alloc_pending_stream_id(&mut self) -> u64 {
+        let id = self.next_pending_stream_id;
+        self.next_pending_stream_id = self.next_pending_stream_id.wrapping_add(1);
+        id
     }
 }
 
@@ -174,6 +189,21 @@ pub struct PipewireClient {
     pub _worker: Arc<JoinHandle<()>>,
 }
 
+fn run_worker_thread(
+    client_name: String,
+    ready_tx: Sender<PWResult<()>>,
+    task_rx: channel::Receiver<WorkerTask>,
+) {
+    let worker = match Worker::new(client_name) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = ready_tx.send(Err(PipewireError::Core(e)));
+            return;
+        }
+    };
+    worker.run(task_rx, ready_tx);
+}
+
 impl PipewireClient {
     pub fn new(client_name: impl Into<String>) -> PWResult<Self> {
         let (task_tx, task_rx) = pipewire::channel::channel::<WorkerTask>();
@@ -182,16 +212,7 @@ impl PipewireClient {
         let client_name = client_name.into();
         let handle = thread::Builder::new()
             .name("PipewireWorker".into())
-            .spawn(move || {
-                let worker = match Worker::new(client_name) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(PipewireError::Core(e)));
-                        return;
-                    }
-                };
-                worker.run(task_rx, ready_tx);
-            })
+            .spawn(|| run_worker_thread(client_name, ready_tx, task_rx))
             .map_err(PipewireError::ThreadSpawn)?;
 
         ready_rx
@@ -232,19 +253,24 @@ impl PipewireClient {
     /// Blocks until all currently registered object proxies and their listeners
     /// have finished syncing with the PipeWire server.
     pub fn sync(&self) -> PWResult<()> {
-        self.call(|w, tx| w.sync_until_settled(tx))
+        self.call(|w, tx| {
+            w.sync_until_settled(move |res| {
+                let _ = tx.send(res);
+            });
+        })
     }
 
-    pub fn snapshot(&self) -> ModelSnapshot {
+    pub fn snapshot(&self) -> Models {
         self.call(|w, tx| {
-            let _ = tx.send(w.state.borrow().snapshot.clone());
+            let _ = tx.send(w.state.borrow().graph.snapshot());
         })
     }
 
     pub fn link_ports(&self, out_port: PortId, in_port: PortId, linger: bool) -> PWResult<LinkId> {
         self.call(move |w, tx| {
-            let res = w.handle_create_link(out_port, in_port, linger);
-            w.respond_synced(tx, res);
+            if let Err(err) = w.handle_create_link(out_port, in_port, linger, tx.clone()) {
+                let _ = tx.send(Err(err));
+            }
         })
     }
 
@@ -381,81 +407,66 @@ impl Worker {
     }
 
     pub(crate) fn set_stream_state(&self, node_id: NodeId, playing: bool) {
-        if let Some(stream) = self.state.borrow().active_streams.get(&node_id) {
+        if let Some(stream) = self.state.borrow().graph.get_stream(node_id) {
             let _ = stream.set_active(playing);
         }
     }
 
     pub(crate) fn destroy_stream(&self, node_id: NodeId) {
-        self.state.borrow_mut().active_streams.remove(&node_id);
+        self.state.borrow_mut().graph.remove_stream(node_id);
     }
 
     fn sync_barrier(&self, callback: impl FnOnce() + 'static) -> Result<(), pipewire::Error> {
         self.state
             .borrow_mut()
-            .sync
+            .sync_engine
             .sync_barrier(&self.core, callback)
     }
 
-    /// Sends `Err(err)` immediately, or waits for a `core.sync(0)` barrier
-    /// before sending `Ok(value)` on `responder`.
+    /// Sends `Err(err)` immediately, or waits until all pending PipeWire
+    /// requests and graph proxy bindings have settled before sending `Ok(value)`.
     fn respond_synced<T: 'static>(&self, responder: Sender<PWResult<T>>, res: PWResult<T>) {
         match res {
-            Ok(value) => self.sync_barrier_and_respond(responder, value),
+            Ok(value) => self.sync_until_settled(move |sync_res| {
+                let _ = responder.send(sync_res.map(|()| value));
+            }),
             Err(err) => {
                 let _ = responder.send(Err(err));
             }
         }
     }
 
-    /// Performs `core.sync(0)` and sends `Ok(value)` to `responder` once the
-    /// sync completes, or `Err(PipewireError::Core(err))` if scheduling sync fails.
-    fn sync_barrier_and_respond<T: 'static>(&self, responder: Sender<PWResult<T>>, value: T) {
-        let responder_ = responder.clone();
-
-        let sync_res = self.sync_barrier(move || {
-            let _ = responder_.send(Ok(value));
-        });
-
-        if let Err(err) = sync_res {
-            let _ = responder.send(Err(PipewireError::Core(err)));
-        }
-    }
-
     /// Repeatedly issues `core.sync(0)` until a full PipeWire round-trip completes
-    /// without binding new proxies or marking worker state dirty.
-    fn sync_until_settled(&self, responder: Sender<PWResult<()>>) {
-        let gen_before = self.state.borrow().sync.generation();
+    /// without binding new proxies or marking worker state dirty, then runs `on_done`.
+    fn sync_until_settled(&self, on_done: impl FnOnce(PWResult<()>) + 'static) {
+        let gen_before = self.state.borrow().sync_engine.generation();
         let self_ = self.clone();
-        let responder_ = responder.clone();
+        let on_done = Rc::new(RefCell::new(Some(on_done)));
+        let on_done_ = Rc::clone(&on_done);
 
         let sync_res = self.sync_barrier(move || {
             let settled = {
                 let mut state = self_.state.borrow_mut();
-                state.sync.mark_synced(gen_before);
-                state.sync.generation() == gen_before
+                state.sync_engine.mark_synced(gen_before);
+                state.sync_engine.generation() == gen_before
+            };
+
+            let Some(cb) = on_done_.borrow_mut().take() else {
+                return;
             };
 
             if !settled {
-                self_.sync_until_settled(responder_);
+                self_.sync_until_settled(cb);
             } else {
-                let _ = responder_.send(Ok(()));
+                cb(Ok(()));
             }
         });
 
-        if let Err(err) = sync_res {
-            let _ = responder.send(Err(PipewireError::Core(err)));
+        if let Err(err) = sync_res
+            && let Some(cb) = on_done.borrow_mut().take()
+        {
+            cb(Err(PipewireError::Core(err)));
         }
-    }
-
-    fn bind_global<T: ProxyT>(
-        registry: &RegistryRc,
-        state: &mut WorkerState,
-        obj: &GlobalObject<&DictRef>,
-    ) -> Result<T, pipewire::Error> {
-        let proxy = registry.bind(obj)?;
-        state.mark_dirty();
-        Ok(proxy)
     }
 
     fn setup_core_listener(&self) -> core::Listener {
@@ -463,8 +474,7 @@ impl Worker {
         self.core
             .add_listener_local()
             .done(move |id, seq| {
-                let cb = state.borrow_mut().sync.take_done_callback(id, seq);
-                if let Some(cb) = cb {
+                if let Some(cb) = state.borrow_mut().sync_engine.take_done_callback(id, seq) {
                     cb();
                 }
             })
@@ -487,189 +497,12 @@ impl Worker {
 
     fn on_global_added(&self, obj: &GlobalObject<&DictRef>) {
         let mut state = self.state.borrow_mut();
-        state.global_objects.insert(obj.id, obj.to_owned());
-
-        match obj.type_ {
-            ObjectType::Node => {
-                let props = obj.props.as_ref();
-                let node = NodeModel {
-                    id: NodeId(obj.id),
-                    name: props
-                        .and_then(|p| p.get("node.name"))
-                        .unwrap_or_default()
-                        .into(),
-                    description: props
-                        .and_then(|p| p.get("node.description"))
-                        .map(Into::into),
-                    media_class: props
-                        .and_then(|p| p.get("media.class"))
-                        .map(MediaClass::from),
-                    app_name: props
-                        .and_then(|p| p.get("application.name"))
-                        .map(Into::into),
-                    pid: props
-                        .and_then(|p| p.get("application.process.id"))
-                        .and_then(|p| p.parse().ok()),
-                };
-                state.snapshot.nodes.insert(node.id, node);
-            }
-            ObjectType::Port => {
-                let props = obj.props.as_ref();
-                let Some(node_id) = props
-                    .and_then(|p| p.get("node.id"))
-                    .and_then(|id| id.parse().ok())
-                else {
-                    return;
-                };
-
-                let direction = props
-                    .and_then(|p| p.get("port.direction"))
-                    .and_then(|d| Direction::from_str(d).ok())
-                    .unwrap_or(Direction::Output);
-
-                let channel = props
-                    .and_then(|p| p.get("audio.channel"))
-                    .unwrap_or("MONO")
-                    .to_string();
-
-                let port_id = PortId(obj.id);
-                let parent_node_id = NodeId(node_id);
-
-                let port = PortModel {
-                    id: port_id,
-                    node_id: parent_node_id,
-                    direction,
-                    channel,
-                };
-
-                state.snapshot.ports.insert(port_id, port);
-                state
-                    .snapshot
-                    .node_ports
-                    .entry(parent_node_id)
-                    .or_default()
-                    .push(port_id);
-            }
-            ObjectType::Link => {
-                let props = obj.props.as_ref();
-                let Some(out_n) = props
-                    .and_then(|p| p.get("link.output.node"))
-                    .and_then(|id| id.parse().ok())
-                else {
-                    return;
-                };
-                let Some(out_p) = props
-                    .and_then(|p| p.get("link.output.port"))
-                    .and_then(|id| id.parse().ok())
-                else {
-                    return;
-                };
-                let Some(in_n) = props
-                    .and_then(|p| p.get("link.input.node"))
-                    .and_then(|id| id.parse().ok())
-                else {
-                    return;
-                };
-                let Some(in_p) = props
-                    .and_then(|p| p.get("link.input.port"))
-                    .and_then(|id| id.parse().ok())
-                else {
-                    return;
-                };
-
-                let link = LinkModel {
-                    id: LinkId(obj.id),
-                    output_node: NodeId(out_n),
-                    output_port: PortId(out_p),
-                    input_node: NodeId(in_n),
-                    input_port: PortId(in_p),
-                };
-                state.snapshot.links.insert(link.id, link);
-            }
-            ObjectType::Metadata => {
-                let is_default =
-                    obj.props.as_ref().and_then(|p| p.get("metadata.name")) == Some("default");
-
-                if !is_default {
-                    return;
-                }
-
-                let metadata_proxy: pipewire::metadata::Metadata =
-                    match Self::bind_global(&self.registry, &mut state, obj) {
-                        Ok(proxy) => proxy,
-                        Err(e) => {
-                            error!("failed to bind default metadata proxy: {e}");
-                            return;
-                        }
-                    };
-
-                let state_ = Rc::clone(&self.state);
-                let listener = metadata_proxy
-                    .add_listener_local()
-                    .property(move |_, key, _, value| {
-                        let Some((key, value)) = key.zip(value) else {
-                            return 0;
-                        };
-
-                        let entry_name = parse_named_entry(value);
-
-                        let mut st = state_.borrow_mut();
-                        match key {
-                            "default.configured.audio.sink" => {
-                                st.snapshot.metadata.default_configured_audio_sink = entry_name;
-                            }
-                            "default.configured.audio.source" => {
-                                st.snapshot.metadata.default_configured_audio_source = entry_name;
-                            }
-                            "default.audio.sink" => {
-                                st.snapshot.metadata.default_audio_sink = entry_name;
-                            }
-                            "default.audio.source" => {
-                                st.snapshot.metadata.default_audio_source = entry_name;
-                            }
-                            _ => {}
-                        }
-
-                        0
-                    })
-                    .register();
-
-                state._default_metadata_proxy = Some(metadata_proxy);
-                state._default_metadata_listener = Some(listener);
-            }
-            _ => {}
-        }
+        let status = state.graph.on_global_added(&self.registry, obj);
+        state.sync_engine.record_graph_sync(status);
     }
 
     fn on_global_removed(&self, id: u32) {
-        let mut state = self.state.borrow_mut();
-        state.global_objects.remove(&id);
-
-        let node_id = NodeId(id);
-        let port_id = PortId(id);
-        let link_id = LinkId(id);
-
-        state.snapshot.nodes.remove(&node_id);
-        state.snapshot.links.remove(&link_id);
-        state.active_links.remove(&link_id);
-        state.active_streams.remove(&node_id);
-
-        if let Some(port) = state.snapshot.ports.remove(&port_id)
-            && let Some(ports) = state.snapshot.node_ports.get_mut(&port.node_id)
-        {
-            ports.retain(|&p| p != port_id);
-        }
-        state.snapshot.node_ports.remove(&node_id);
-
-        if state
-            ._default_metadata_proxy
-            .as_ref()
-            .is_some_and(|p| p.upcast_ref().id() == id)
-        {
-            state._default_metadata_proxy = None;
-            state._default_metadata_listener = None;
-            state.snapshot.metadata = DefaultMetadata::default();
-        }
+        self.state.borrow_mut().graph.on_global_removed(id);
     }
 
     fn handle_create_link(
@@ -677,7 +510,8 @@ impl Worker {
         out_port: PortId,
         in_port: PortId,
         linger: bool,
-    ) -> PWResult<LinkId> {
+        responder: Sender<PWResult<LinkId>>,
+    ) -> PWResult<()> {
         let props = properties! {
             "link.output.port" => out_port.0.to_string(),
             "link.input.port" => in_port.0.to_string(),
@@ -689,23 +523,54 @@ impl Worker {
             .create_object::<pipewire::link::Link>("link-factory", &props)
             .map_err(|e| PipewireError::LinkCreation(e.to_string()))?;
 
-        let link_id = LinkId(link_proxy.upcast_ref().id());
-        self.state
-            .borrow_mut()
-            .active_links
-            .insert(link_id, link_proxy);
+        let bound_id = Rc::new(Cell::new(None));
+        let bound_id_ = Rc::clone(&bound_id);
+        let bound_listener = link_proxy
+            .upcast_ref()
+            .add_listener_local()
+            .bound(move |global_id| {
+                bound_id_.set(Some(LinkId(global_id)));
+            })
+            .register();
 
-        Ok(link_id)
+        self.state.borrow_mut().mark_dirty();
+
+        let self_ = self.clone();
+        self.sync_until_settled(move |sync_res| {
+            // Unregister the temporary proxy listener before storing or dropping `link_proxy`.
+            drop(bound_listener);
+
+            let res = sync_res.and_then(|()| {
+                let link_id = bound_id.get().ok_or_else(|| {
+                    PipewireError::LinkCreation("link was not bound by server".into())
+                })?;
+
+                if !linger {
+                    self_
+                        .state
+                        .borrow_mut()
+                        .graph
+                        .insert_owned_link(link_id, link_proxy);
+                }
+
+                Ok(link_id)
+            });
+
+            let _ = responder.send(res);
+        });
+
+        Ok(())
     }
 
     fn handle_destroy_link(&self, link_id: LinkId) -> PWResult<()> {
-        self.state.borrow_mut().active_links.remove(&link_id);
+        self.state.borrow_mut().graph.remove_owned_link(link_id);
 
         self.registry
             .destroy_global(link_id.0)
             .into_result()
             .map_err(|_| PipewireError::LinkDestruction)?;
 
+        self.state.borrow_mut().mark_dirty();
         Ok(())
     }
 
@@ -751,29 +616,66 @@ impl Worker {
             .connect(spa::utils::Direction::Output, None, flags, &mut params)
             .map_err(|e| PipewireError::StreamCreation(e.to_string()))?;
 
-        let stream_ = stream.clone();
+        let pending_id = self.state.borrow_mut().alloc_pending_stream_id();
         let self_ = self.clone();
 
         let listener = stream
             .add_local_listener()
             .state_changed(move |stream, _, old, new| match new {
                 StreamState::Streaming if old == StreamState::Paused => {
-                    let node_id = NodeId(stream.node_id());
-                    self_
-                        .state
-                        .borrow_mut()
-                        .active_streams
-                        .insert(node_id, stream_.clone());
-
-                    self_.sync_barrier_and_respond(responder.clone(), node_id);
+                    let pending = self_.state.borrow_mut().pending_streams.remove(&pending_id);
+                    if let Some(PendingStream {
+                        listener,
+                        stream: stream_rc,
+                    }) = pending
+                    {
+                        let node_id = NodeId(stream.node_id());
+                        {
+                            let mut state = self_.state.borrow_mut();
+                            state.graph.insert_stream(node_id, stream_rc, listener);
+                            state.mark_dirty();
+                        }
+                        self_.respond_synced(responder.clone(), Ok(node_id));
+                    }
                 }
                 StreamState::Error(err_msg) => {
-                    let _ = responder.send(Err(PipewireError::StreamCreation(err_msg.to_string())));
+                    if self_
+                        .state
+                        .borrow()
+                        .pending_streams
+                        .contains_key(&pending_id)
+                    {
+                        let _ =
+                            responder.send(Err(PipewireError::StreamCreation(err_msg.to_string())));
+                        let self__ = self_.clone();
+                        let _ = self_.sync_barrier(move || {
+                            self__
+                                .state
+                                .borrow_mut()
+                                .pending_streams
+                                .remove(&pending_id);
+                        });
+                    }
                 }
                 StreamState::Unconnected => {
-                    let _ = responder.send(Err(PipewireError::StreamCreation(
-                        "stream disconnected unexpectedly during setup".into(),
-                    )));
+                    if self_
+                        .state
+                        .borrow()
+                        .pending_streams
+                        .contains_key(&pending_id)
+                    {
+                        let _ = responder.send(Err(PipewireError::StreamCreation(
+                            "stream disconnected unexpectedly during setup".into(),
+                        )));
+                        let self__ = self_.clone();
+                        let _ = self_.sync_barrier(move || {
+                            self__
+                                .state
+                                .borrow_mut()
+                                .pending_streams
+                                .remove(&pending_id);
+                        });
+                    }
                 }
                 _ => {}
             })
@@ -817,8 +719,8 @@ impl Worker {
 
         self.state
             .borrow_mut()
-            .active_stream_listeners
-            .push(listener);
+            .pending_streams
+            .insert(pending_id, PendingStream { listener, stream });
 
         let _ = self.core.sync(0);
         Ok(())
@@ -827,20 +729,7 @@ impl Worker {
 
 #[cfg(test)]
 mod test {
-    use std::cell::Cell;
-
     use super::*;
-
-    #[test]
-    fn parse_default_metadata_prop() {
-        let json = r#"
-            {
-                "name": "something"
-            }
-        "#;
-
-        assert_eq!(parse_named_entry(json), Some("something".to_string()));
-    }
 
     #[test]
     fn sync_engine_tracks_graph_status_and_core_done() {
