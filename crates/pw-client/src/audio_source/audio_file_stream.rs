@@ -4,6 +4,7 @@ use std::path::Path;
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+use log::warn;
 use rtrb::{Consumer, Producer, RingBuffer};
 use symphonia::core::audio::{AudioSpec as SymphoniaAudioSpec, ChannelLabel, Channels, Position};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder};
@@ -17,6 +18,7 @@ use super::{
 };
 
 const MIN_SLEEP_MICROS: u64 = 2_000;
+const MIN_TINY_BUFFER_SLEEP_MICROS: u64 = 100;
 const MAX_SLEEP_MICROS: u64 = 100_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +146,7 @@ impl AudioSource for AudioFileStream {
             return ReadStatus::Finished;
         };
 
-        let channels = (self.audio_spec.channels() as usize).max(1);
+        let channels = self.audio_spec.channels() as usize;
         let max_frame_samples = (buf.len() / channels) * channels;
         if max_frame_samples == 0 {
             return ReadStatus::Samples(0);
@@ -342,6 +344,9 @@ fn spawn_decoder_thread(
 
                 let decoded_channels = decoded.spec().channels().count();
                 if decoded_channels != expected_channels {
+                    warn!(
+                        "skipping audio packet with {decoded_channels} channels (expected {expected_channels})"
+                    );
                     continue;
                 }
 
@@ -374,6 +379,10 @@ fn push_frames_to_ring_buffer(
     samples_per_second: u64,
 ) -> bool {
     let mut remaining = samples;
+    let buffer_micros =
+        (ring_buffer_capacity as u64).saturating_mul(1_000_000) / samples_per_second.max(1);
+    let min_sleep = MIN_SLEEP_MICROS.min((buffer_micros / 2).max(MIN_TINY_BUFFER_SLEEP_MICROS));
+    let max_sleep = MAX_SLEEP_MICROS.max(min_sleep);
 
     while !remaining.is_empty() {
         if producer.is_abandoned() {
@@ -391,8 +400,9 @@ fn push_frames_to_ring_buffer(
             let target_free_slots = (ring_buffer_capacity as u64 / 2)
                 .min(remaining.len() as u64)
                 .max(channels as u64);
-            let sleep_micros = ((target_free_slots * 1_000_000) / samples_per_second.max(1))
-                .clamp(MIN_SLEEP_MICROS, MAX_SLEEP_MICROS);
+            let sleep_micros = (target_free_slots.saturating_mul(1_000_000)
+                / samples_per_second.max(1))
+            .clamp(min_sleep, max_sleep);
 
             thread::park_timeout(Duration::from_micros(sleep_micros));
         }

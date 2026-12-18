@@ -5,8 +5,10 @@ use pipewire::spa::{
     sys::spa_audio_channel,
 };
 
+#[cfg(feature = "audio-file")]
 pub mod audio_file_stream;
 
+#[cfg(feature = "audio-file")]
 pub use audio_file_stream::{AudioFileStream, AudioSourceError};
 
 /// Maximum number of audio channels supported by PipeWire SPA.

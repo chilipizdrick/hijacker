@@ -1,5 +1,5 @@
 use std::{
-    cell::{Ref, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::HashMap,
     fmt::Display,
     rc::Rc,
@@ -27,7 +27,7 @@ use serde::Deserialize;
 /// server and therefore requires a `core.sync` round-trip to settle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-pub enum GraphSyncStatus {
+pub(crate) enum GraphSyncStatus {
     /// No asynchronous PipeWire request was issued; existing sync state is unaffected.
     Settled,
     /// One or more asynchronous PipeWire requests were issued (e.g. a proxy was
@@ -37,7 +37,7 @@ pub enum GraphSyncStatus {
 }
 
 impl GraphSyncStatus {
-    pub fn needs_sync(self) -> bool {
+    pub(crate) fn needs_sync(self) -> bool {
         matches!(self, Self::SyncNeeded)
     }
 }
@@ -63,10 +63,6 @@ pub struct Graph {
 }
 
 impl Graph {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Borrows the current live [`Models`] on the PipeWire main-loop thread.
     pub fn models(&self) -> Ref<'_, Models> {
         self.models.borrow()
@@ -99,12 +95,12 @@ impl Graph {
 
     /// Stores a client-created non-lingering link proxy so it stays alive on
     /// the PipeWire server until destroyed or removed.
-    pub fn insert_owned_link(&mut self, id: LinkId, link: Link) {
+    pub(crate) fn insert_owned_link(&mut self, id: LinkId, link: Link) {
         self.proxies.owned_links.insert(id, link);
     }
 
     /// Drops a client-created non-lingering link proxy, if present.
-    pub fn remove_owned_link(&mut self, id: LinkId) -> bool {
+    pub(crate) fn remove_owned_link(&mut self, id: LinkId) -> bool {
         self.proxies.owned_links.remove(&id).is_some()
     }
 
@@ -113,23 +109,32 @@ impl Graph {
     }
 
     /// Registers a client-owned PipeWire stream and its listener under its node ID.
-    pub fn insert_stream(
+    pub(crate) fn insert_stream(
         &mut self,
         node_id: NodeId,
         stream: StreamRc,
         listener: StreamListener<()>,
+        playing: Rc<Cell<bool>>,
     ) {
         self.listeners.streams.remove(&node_id);
-        self.proxies.streams.insert(node_id, stream);
+        self.proxies
+            .streams
+            .insert(node_id, StreamEntry { stream, playing });
         self.listeners.streams.insert(node_id, listener);
     }
 
     pub fn get_stream(&self, node_id: NodeId) -> Option<&StreamRc> {
-        self.proxies.streams.get(&node_id)
+        self.proxies.streams.get(&node_id).map(|e| &e.stream)
+    }
+
+    pub(crate) fn set_stream_playing(&self, node_id: NodeId, playing: bool) -> Option<StreamRc> {
+        let entry = self.proxies.streams.get(&node_id)?;
+        entry.playing.set(playing);
+        Some(entry.stream.clone())
     }
 
     /// Unregisters and drops a client-owned stream (removing its listener first).
-    pub fn remove_stream(&mut self, node_id: NodeId) -> bool {
+    pub(crate) fn remove_stream(&mut self, node_id: NodeId) -> bool {
         self.listeners.streams.remove(&node_id);
         self.proxies.streams.remove(&node_id).is_some()
     }
@@ -138,7 +143,7 @@ impl Graph {
     ///
     /// Returns [`GraphSyncStatus::SyncNeeded`] when a proxy was bound and its
     /// listener registered.
-    pub fn on_global_added(
+    pub(crate) fn on_global_added(
         &mut self,
         registry: &Registry,
         obj: &GlobalObject<&DictRef>,
@@ -156,7 +161,7 @@ impl Graph {
     }
 
     /// Fallible variant of [`Self::on_global_added`].
-    pub fn try_on_global_added(
+    pub(crate) fn try_on_global_added(
         &mut self,
         registry: &Registry,
         obj: &GlobalObject<&DictRef>,
@@ -342,7 +347,7 @@ impl Graph {
         Ok(GraphSyncStatus::SyncNeeded)
     }
 
-    pub fn on_global_removed(&mut self, id: u32) {
+    pub(crate) fn on_global_removed(&mut self, id: u32) {
         let removed = self.global_objects.remove(&id);
 
         match removed.as_ref().map(|g| &g.type_) {
@@ -458,18 +463,35 @@ impl Models {
             .collect()
     }
 
-    /// Pairs output ports of `src` with input ports of `dst` by matching
-    /// channel name first, falling back to positional pairing if no channel
-    /// names match.
+    /// Pairs audio output ports of `src` with audio input ports of `dst` 1-to-1
+    /// by matching channel name first, falling back to positional pairing if no
+    /// channel names match. Non-audio (e.g. MIDI/control/video) ports are ignored.
     pub fn match_ports(&self, src: NodeId, dst: NodeId) -> Vec<(PortId, PortId)> {
-        let mut out_ports = self.ports_for_node(src, Direction::Out);
-        let mut in_ports = self.ports_for_node(dst, Direction::In);
+        let mut out_ports: Vec<&PortModel> = self
+            .ports
+            .values()
+            .filter(|p| p.node_id == src && p.direction == Direction::Out && p.is_audio())
+            .collect();
+        let mut in_ports: Vec<&PortModel> = self
+            .ports
+            .values()
+            .filter(|p| p.node_id == dst && p.direction == Direction::In && p.is_audio())
+            .collect();
         out_ports.sort_by_key(|p| p.id);
         in_ports.sort_by_key(|p| p.id);
 
+        let mut used_in = vec![false; in_ports.len()];
         let mut matches = Vec::new();
         for out in &out_ports {
-            if let Some(matching_in) = in_ports.iter().find(|i| i.channel == out.channel) {
+            let Some(out_ch) = out.channel.as_deref() else {
+                continue;
+            };
+            if let Some((idx, matching_in)) = in_ports
+                .iter()
+                .enumerate()
+                .find(|(idx, inp)| !used_in[*idx] && inp.channel.as_deref() == Some(out_ch))
+            {
+                used_in[idx] = true;
                 matches.push((out.id, matching_in.id));
             }
         }
@@ -484,6 +506,11 @@ impl Models {
     }
 }
 
+struct StreamEntry {
+    stream: StreamRc,
+    playing: Rc<Cell<bool>>,
+}
+
 #[derive(Default)]
 struct Proxies {
     nodes: HashMap<NodeId, Node>,
@@ -491,7 +518,7 @@ struct Proxies {
     links: HashMap<LinkId, Link>,
     owned_links: HashMap<LinkId, Link>,
     default_meta: Option<Metadata>,
-    streams: HashMap<NodeId, StreamRc>,
+    streams: HashMap<NodeId, StreamEntry>,
 }
 
 #[derive(Default)]
@@ -572,26 +599,27 @@ pub struct PortModel {
     pub id: PortId,
     pub node_id: NodeId,
     pub direction: Direction,
-    pub channel: String,
+    pub channel: Option<String>,
+    pub format_dsp: Option<String>,
+    pub is_monitor: bool,
+    pub is_control: bool,
 }
 
 impl PortModel {
+    pub fn is_audio(&self) -> bool {
+        !self.is_control
+            && (self.channel.is_some()
+                || self
+                    .format_dsp
+                    .as_deref()
+                    .is_some_and(|fmt| fmt.contains("audio")))
+    }
+
     fn from_global_props(id: PortId, props: &DictRef) -> Option<Self> {
-        let node_id = props
-            .get(*keys::NODE_ID)
-            .and_then(|v| v.parse().ok())
-            .map(NodeId)?;
         let direction = props
             .get(*keys::PORT_DIRECTION)
             .and_then(|d| Direction::from_str(d).ok())?;
-        let channel = props.get(*keys::AUDIO_CHANNEL).unwrap_or("MONO").to_owned();
-
-        Some(Self {
-            id,
-            node_id,
-            direction,
-            channel,
-        })
+        Self::from_info_props(id, direction, props, None)
     }
 
     fn from_info_props(
@@ -605,13 +633,15 @@ impl PortModel {
             .and_then(|v| v.parse().ok())
             .map(NodeId)
             .or(fallback_node_id)?;
-        let channel = props.get(*keys::AUDIO_CHANNEL).unwrap_or("MONO").to_owned();
 
         Some(Self {
             id,
             node_id,
             direction,
-            channel,
+            channel: props.get(*keys::AUDIO_CHANNEL).map(str::to_owned),
+            format_dsp: props.get(*keys::FORMAT_DSP).map(str::to_owned),
+            is_monitor: props.get(*keys::PORT_MONITOR) == Some("true"),
+            is_control: props.get(*keys::PORT_CONTROL) == Some("true"),
         })
     }
 }
@@ -733,7 +763,7 @@ struct NamedMetadataEntry {
 
 /// Extracts the `"name"` string field from a PipeWire default-metadata JSON
 /// object (e.g. `{"name": "alsa_output.pci-0000_00_1f.3.analog-stereo"}`).
-pub(crate) fn parse_named_entry(object: &str) -> Option<String> {
+fn parse_named_entry(object: &str) -> Option<String> {
     serde_json::from_str::<NamedMetadataEntry>(object)
         .ok()
         .map(|entry| entry.name)
@@ -781,49 +811,113 @@ mod tests {
         );
     }
 
+    fn audio_port(id: u32, node_id: u32, direction: Direction, channel: Option<&str>) -> PortModel {
+        PortModel {
+            id: PortId(id),
+            node_id: NodeId(node_id),
+            direction,
+            channel: channel.map(str::to_owned),
+            format_dsp: Some("32 bit float mono audio".into()),
+            is_monitor: false,
+            is_control: false,
+        }
+    }
+
     #[test]
     fn models_match_ports_by_channel_and_fallback() {
         let mut models = Models::default();
-        models.ports.insert(
-            PortId(10),
-            PortModel {
-                id: PortId(10),
-                node_id: NodeId(1),
-                direction: Direction::Out,
-                channel: "FL".into(),
-            },
-        );
-        models.ports.insert(
-            PortId(11),
-            PortModel {
-                id: PortId(11),
-                node_id: NodeId(1),
-                direction: Direction::Out,
-                channel: "FR".into(),
-            },
-        );
-        models.ports.insert(
-            PortId(20),
-            PortModel {
-                id: PortId(20),
-                node_id: NodeId(2),
-                direction: Direction::In,
-                channel: "FR".into(),
-            },
-        );
-        models.ports.insert(
-            PortId(21),
-            PortModel {
-                id: PortId(21),
-                node_id: NodeId(2),
-                direction: Direction::In,
-                channel: "FL".into(),
-            },
-        );
+        models
+            .ports
+            .insert(PortId(10), audio_port(10, 1, Direction::Out, Some("FL")));
+        models
+            .ports
+            .insert(PortId(11), audio_port(11, 1, Direction::Out, Some("FR")));
+        models
+            .ports
+            .insert(PortId(20), audio_port(20, 2, Direction::In, Some("FR")));
+        models
+            .ports
+            .insert(PortId(21), audio_port(21, 2, Direction::In, Some("FL")));
 
         assert_eq!(
             models.match_ports(NodeId(1), NodeId(2)),
             vec![(PortId(10), PortId(21)), (PortId(11), PortId(20))]
         );
+    }
+
+    #[test]
+    fn models_match_ports_pairs_duplicate_channels_one_to_one_and_skips_midi() {
+        let mut models = Models::default();
+        models
+            .ports
+            .insert(PortId(10), audio_port(10, 1, Direction::Out, Some("MONO")));
+        models
+            .ports
+            .insert(PortId(11), audio_port(11, 1, Direction::Out, Some("MONO")));
+        // Non-audio MIDI port on src must be ignored.
+        models.ports.insert(
+            PortId(12),
+            PortModel {
+                id: PortId(12),
+                node_id: NodeId(1),
+                direction: Direction::Out,
+                channel: None,
+                format_dsp: Some("8 bit raw midi".into()),
+                is_monitor: false,
+                is_control: false,
+            },
+        );
+        models
+            .ports
+            .insert(PortId(20), audio_port(20, 2, Direction::In, Some("MONO")));
+        models
+            .ports
+            .insert(PortId(21), audio_port(21, 2, Direction::In, Some("MONO")));
+        // Control port on dst must be ignored.
+        models.ports.insert(
+            PortId(22),
+            PortModel {
+                id: PortId(22),
+                node_id: NodeId(2),
+                direction: Direction::In,
+                channel: Some("MONO".into()),
+                format_dsp: None,
+                is_monitor: false,
+                is_control: true,
+            },
+        );
+
+        assert_eq!(
+            models.match_ports(NodeId(1), NodeId(2)),
+            vec![(PortId(10), PortId(20)), (PortId(11), PortId(21))]
+        );
+    }
+
+    #[test]
+    fn port_model_is_audio_classification() {
+        assert!(audio_port(1, 1, Direction::Out, Some("FL")).is_audio());
+        assert!(audio_port(2, 1, Direction::Out, None).is_audio());
+
+        let midi = PortModel {
+            id: PortId(3),
+            node_id: NodeId(1),
+            direction: Direction::Out,
+            channel: None,
+            format_dsp: Some("8 bit raw midi".into()),
+            is_monitor: false,
+            is_control: false,
+        };
+        assert!(!midi.is_audio());
+
+        let control = PortModel {
+            id: PortId(4),
+            node_id: NodeId(1),
+            direction: Direction::In,
+            channel: Some("MONO".into()),
+            format_dsp: Some("32 bit float mono audio".into()),
+            is_monitor: false,
+            is_control: true,
+        };
+        assert!(!control.is_audio());
     }
 }

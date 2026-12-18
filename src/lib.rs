@@ -1,13 +1,10 @@
 pub mod args;
-pub mod client;
 pub mod subcommands;
 
 use anyhow::Context;
+use pw_client::PipewireClient;
 
-use crate::{
-    args::{CliArgs, Command},
-    client::PipewireClient,
-};
+use crate::args::{CliArgs, Command};
 
 pub fn run(args: CliArgs) -> anyhow::Result<()> {
     let client =

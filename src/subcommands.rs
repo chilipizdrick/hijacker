@@ -2,17 +2,23 @@ use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, anyhow};
 use log::debug;
+use pw_client::{AudioFileStream, LinkToggleResult, Models, NodeId, NodeModel, PipewireClient};
 
-use crate::{
-    args::{LinkArgs, PlayArgs},
-    client::{AudioFileStream, LinkToggleResult, Models, NodeId, NodeModel, PipewireClient},
-};
+use crate::args::{LinkArgs, PlayArgs};
 
 pub fn play(client: &PipewireClient, args: PlayArgs) -> anyhow::Result<()> {
-    let snapshot = client.snapshot();
+    let snapshot = client.snapshot()?;
+    play_with_snapshot(client, &snapshot, args)
+}
+
+fn play_with_snapshot(
+    client: &PipewireClient,
+    snapshot: &Models,
+    args: PlayArgs,
+) -> anyhow::Result<()> {
     debug!("got default metadata: {:?}", snapshot.default_meta);
 
-    let source_node = resolve_reference_source(&snapshot, args.source_node_name.as_deref())?;
+    let source_node = resolve_reference_source(snapshot, args.source_node_name.as_deref())?;
     debug!("found reference source node: {source_node:?}");
 
     let downstream_links = snapshot.downstream_links(source_node.id);
@@ -46,7 +52,7 @@ pub fn play(client: &PipewireClient, args: PlayArgs) -> anyhow::Result<()> {
     debug!("started stream playback");
 
     debug!("waiting for stream playback to finish");
-    stream.wait_until_finished();
+    stream.wait_until_finished()?;
 
     Ok(())
 }
@@ -55,7 +61,7 @@ pub fn play(client: &PipewireClient, args: PlayArgs) -> anyhow::Result<()> {
 /// active audio source with that name exists; otherwise falls back to the
 /// configured default audio source (useful for optional DSP tools like EasyEffects).
 pub fn clever_play(client: &PipewireClient, mut args: PlayArgs) -> anyhow::Result<()> {
-    let snapshot = client.snapshot();
+    let snapshot = client.snapshot()?;
 
     let has_configured_source = args.source_node_name.as_deref().is_some_and(|name| {
         snapshot
@@ -71,11 +77,11 @@ pub fn clever_play(client: &PipewireClient, mut args: PlayArgs) -> anyhow::Resul
         debug!("playing with default audio source as reference");
     }
 
-    play(client, args)
+    play_with_snapshot(client, &snapshot, args)
 }
 
 pub fn link(client: &PipewireClient, args: LinkArgs) -> anyhow::Result<()> {
-    let snapshot = client.snapshot();
+    let snapshot = client.snapshot()?;
 
     let source_node = resolve_node(
         &snapshot,
