@@ -1,3 +1,4 @@
+pub mod audio_source;
 pub mod graph;
 pub mod stream;
 pub mod sync_engine;
@@ -12,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use pipewire::channel;
 use pipewire::core::CoreRc;
 
+pub use audio_source::{AudioSource, audio_file_stream::AudioFileStream};
 pub use graph::{
     DefaultMetadataModel, Direction, Graph, GraphSyncStatus, LinkId, LinkModel, MediaClass, Models,
     NodeId, NodeModel, PortId, PortModel,

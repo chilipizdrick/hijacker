@@ -17,9 +17,9 @@ use pipewire::{
     stream::{Stream, StreamFlags, StreamListener, StreamRc, StreamState},
 };
 
-use crate::{
-    audio_source::AudioSource,
-    client::{PWResult, PipewireClient, PipewireError, Worker, WorkerTask, graph::NodeId},
+use crate::client::{
+    PWResult, PipewireClient, PipewireError, Worker, WorkerTask, audio_source::AudioSource,
+    graph::NodeId,
 };
 
 #[derive(Debug, Clone)]
