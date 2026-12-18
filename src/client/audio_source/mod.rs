@@ -1,10 +1,263 @@
-use pipewire::spa::param::audio::AudioInfoRaw;
+use std::array;
+
+use pipewire::spa::{
+    param::audio::{AudioFormat, AudioInfoRaw, AudioInfoRawFlags, MAX_CHANNELS},
+    sys::spa_audio_channel,
+};
+
+use crate::client::{PWResult, PipewireError};
 
 pub mod audio_file_stream;
 
-/// A generic audio source, may be a handle to an audio file with set up decoder, can be a real time
-/// audio stream coming from pysical device.
+pub use audio_file_stream::{AudioFileStream, AudioSourceError};
+
+/// Maximum number of audio channels supported by PipeWire SPA.
+pub const MAX_AUDIO_CHANNELS: usize = MAX_CHANNELS;
+
+/// Native-endian interleaved 32-bit float PCM format used by all [`AudioSource`]s.
+#[cfg(target_endian = "little")]
+const NATIVE_F32_FORMAT: AudioFormat = AudioFormat::F32LE;
+#[cfg(target_endian = "big")]
+const NATIVE_F32_FORMAT: AudioFormat = AudioFormat::F32BE;
+
+/// Format specification for an interleaved native-endian `f32` [`AudioSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSpec {
+    pub sample_rate: u32,
+    pub layout: ChannelLayout,
+}
+
+impl AudioSpec {
+    pub fn mono(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            layout: ChannelLayout::Positioned(vec![ChannelPosition::Mono]),
+        }
+    }
+
+    pub fn stereo(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            layout: ChannelLayout::Positioned(vec![
+                ChannelPosition::FrontLeft,
+                ChannelPosition::FrontRight,
+            ]),
+        }
+    }
+
+    pub fn positioned(sample_rate: u32, positions: impl Into<Vec<ChannelPosition>>) -> Self {
+        Self {
+            sample_rate,
+            layout: ChannelLayout::Positioned(positions.into()),
+        }
+    }
+
+    pub fn unpositioned(sample_rate: u32, channels: u32) -> Self {
+        Self {
+            sample_rate,
+            layout: ChannelLayout::Unpositioned(channels),
+        }
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.layout.channels()
+    }
+
+    /// Converts this spec into a PipeWire `AudioInfoRaw` configured for
+    /// native-endian `f32` PCM, validating sample rate and channel count.
+    pub(crate) fn to_spa_audio_info(&self) -> PWResult<AudioInfoRaw> {
+        if self.sample_rate == 0 {
+            return Err(PipewireError::StreamCreation(
+                "audio sample rate must be greater than zero".into(),
+            ));
+        }
+
+        let channels = self.channels();
+        if channels == 0 || channels as usize > MAX_AUDIO_CHANNELS {
+            return Err(PipewireError::StreamCreation(format!(
+                "unsupported channel count {channels} (must be between 1 and {MAX_AUDIO_CHANNELS})"
+            )));
+        }
+
+        let mut info = AudioInfoRaw::new();
+        info.set_format(NATIVE_F32_FORMAT);
+        info.set_rate(self.sample_rate);
+        info.set_channels(channels);
+
+        match &self.layout {
+            ChannelLayout::Positioned(positions) => {
+                let mut iter = positions.iter().copied().map(ChannelPosition::to_spa);
+                let position_map = array::from_fn(|_| {
+                    iter.next()
+                        .unwrap_or(pipewire::spa::sys::SPA_AUDIO_CHANNEL_UNKNOWN)
+                });
+                info.set_position(position_map);
+            }
+            ChannelLayout::Unpositioned(_) => {
+                info.set_flags(AudioInfoRawFlags::UNPOSITIONED);
+            }
+        }
+
+        Ok(info)
+    }
+}
+
+/// Speaker channel layout for an [`AudioSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelLayout {
+    /// Positioned speaker channels; channel count is `positions.len()`.
+    Positioned(Vec<ChannelPosition>),
+    /// Unpositioned / discrete multi-channel audio (`SPA_AUDIO_FLAG_UNPOSITIONED`).
+    Unpositioned(u32),
+}
+
+impl ChannelLayout {
+    pub fn channels(&self) -> u32 {
+        match self {
+            Self::Positioned(positions) => positions.len() as u32,
+            Self::Unpositioned(count) => *count,
+        }
+    }
+}
+
+/// Logical speaker position for a single channel in [`ChannelLayout::Positioned`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChannelPosition {
+    Mono,
+    FrontLeft,
+    FrontRight,
+    FrontCenter,
+    Lfe,
+    RearLeft,
+    RearRight,
+    FrontLeftCenter,
+    FrontRightCenter,
+    RearCenter,
+    SideLeft,
+    SideRight,
+    TopCenter,
+    TopFrontLeft,
+    TopFrontCenter,
+    TopFrontRight,
+    TopRearLeft,
+    TopRearCenter,
+    TopRearRight,
+    Lfe2,
+    TopSideLeft,
+    TopSideRight,
+    BottomFrontCenter,
+    BottomFrontLeft,
+    BottomFrontRight,
+    FrontLeftWide,
+    FrontRightWide,
+    Unknown,
+}
+
+impl ChannelPosition {
+    pub(crate) fn to_spa(self) -> spa_audio_channel {
+        use pipewire::spa::sys::*;
+
+        match self {
+            Self::Mono => SPA_AUDIO_CHANNEL_MONO,
+            Self::FrontLeft => SPA_AUDIO_CHANNEL_FL,
+            Self::FrontRight => SPA_AUDIO_CHANNEL_FR,
+            Self::FrontCenter => SPA_AUDIO_CHANNEL_FC,
+            Self::Lfe => SPA_AUDIO_CHANNEL_LFE,
+            Self::RearLeft => SPA_AUDIO_CHANNEL_RL,
+            Self::RearRight => SPA_AUDIO_CHANNEL_RR,
+            Self::FrontLeftCenter => SPA_AUDIO_CHANNEL_FLC,
+            Self::FrontRightCenter => SPA_AUDIO_CHANNEL_FRC,
+            Self::RearCenter => SPA_AUDIO_CHANNEL_RC,
+            Self::SideLeft => SPA_AUDIO_CHANNEL_SL,
+            Self::SideRight => SPA_AUDIO_CHANNEL_SR,
+            Self::TopCenter => SPA_AUDIO_CHANNEL_TC,
+            Self::TopFrontLeft => SPA_AUDIO_CHANNEL_TFL,
+            Self::TopFrontCenter => SPA_AUDIO_CHANNEL_TFC,
+            Self::TopFrontRight => SPA_AUDIO_CHANNEL_TFR,
+            Self::TopRearLeft => SPA_AUDIO_CHANNEL_TRL,
+            Self::TopRearCenter => SPA_AUDIO_CHANNEL_TRC,
+            Self::TopRearRight => SPA_AUDIO_CHANNEL_TRR,
+            Self::Lfe2 => SPA_AUDIO_CHANNEL_LFE2,
+            Self::TopSideLeft => SPA_AUDIO_CHANNEL_TSL,
+            Self::TopSideRight => SPA_AUDIO_CHANNEL_TSR,
+            Self::BottomFrontCenter => SPA_AUDIO_CHANNEL_BC,
+            Self::BottomFrontLeft => SPA_AUDIO_CHANNEL_BLC,
+            Self::BottomFrontRight => SPA_AUDIO_CHANNEL_BRC,
+            Self::FrontLeftWide => SPA_AUDIO_CHANNEL_FLW,
+            Self::FrontRightWide => SPA_AUDIO_CHANNEL_FRW,
+            Self::Unknown => SPA_AUDIO_CHANNEL_UNKNOWN,
+        }
+    }
+}
+
+/// Outcome of pulling interleaved `f32` audio samples from an [`AudioSource`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStatus {
+    /// Wrote `n` interleaved `f32` samples into the start of the buffer.
+    /// Any remaining slice `buf[n..]` should be zero-filled by the caller.
+    Samples(usize),
+    /// No samples are currently ready, but the source is still alive (e.g.
+    /// decoder catching up or live input temporarily silent). Output silence
+    /// and keep streaming.
+    Underrun,
+    /// The source has permanently ended and will produce no more samples.
+    Finished,
+}
+
+/// A generic pull-based interleaved `f32` audio source (such as an audio file
+/// decoder, an in-memory buffer, a synthesizer, or a real-time audio stream
+/// coming from a physical device).
 pub trait AudioSource: Send {
-    fn audio_info(&self) -> &AudioInfoRaw;
-    fn consumer(&mut self) -> &mut rtrb::Consumer<f32>;
+    /// Sample rate and channel layout for this source (always native-endian `f32` PCM).
+    fn audio_spec(&self) -> &AudioSpec;
+
+    /// Pulls up to `buf.len()` interleaved `f32` samples into `buf`.
+    ///
+    /// Invoked from PipeWire's real-time audio processing callback;
+    /// implementations must be non-blocking and allocation-free.
+    fn read_samples(&mut self, buf: &mut [f32]) -> ReadStatus;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_spec_converts_to_spa_audio_info() {
+        let stereo = AudioSpec::stereo(48_000);
+        let info = stereo.to_spa_audio_info().expect("valid stereo spec");
+        assert_eq!(info.format(), NATIVE_F32_FORMAT);
+        assert_eq!(info.rate(), 48_000);
+        assert_eq!(info.channels(), 2);
+        assert_eq!(info.position()[0], pipewire::spa::sys::SPA_AUDIO_CHANNEL_FL);
+        assert_eq!(info.position()[1], pipewire::spa::sys::SPA_AUDIO_CHANNEL_FR);
+
+        let mono = AudioSpec::mono(44_100);
+        let mono_info = mono.to_spa_audio_info().expect("valid mono spec");
+        assert_eq!(mono_info.channels(), 1);
+        assert_eq!(
+            mono_info.position()[0],
+            pipewire::spa::sys::SPA_AUDIO_CHANNEL_MONO
+        );
+
+        let unpos = AudioSpec::unpositioned(48_000, 4);
+        let unpos_info = unpos.to_spa_audio_info().expect("valid unpositioned spec");
+        assert_eq!(unpos_info.channels(), 4);
+        assert!(unpos_info.flags().contains(AudioInfoRawFlags::UNPOSITIONED));
+    }
+
+    #[test]
+    fn audio_spec_rejects_invalid_rate_and_channels() {
+        assert!(AudioSpec::stereo(0).to_spa_audio_info().is_err());
+        assert!(
+            AudioSpec::unpositioned(48_000, 0)
+                .to_spa_audio_info()
+                .is_err()
+        );
+        assert!(
+            AudioSpec::unpositioned(48_000, (MAX_AUDIO_CHANNELS + 1) as u32)
+                .to_spa_audio_info()
+                .is_err()
+        );
+    }
 }

@@ -13,7 +13,10 @@ use std::thread::{self, JoinHandle};
 use pipewire::channel;
 use pipewire::core::CoreRc;
 
-pub use audio_source::{AudioSource, audio_file_stream::AudioFileStream};
+pub use audio_source::{
+    AudioFileStream, AudioSource, AudioSourceError, AudioSpec, ChannelLayout, ChannelPosition,
+    ReadStatus,
+};
 pub use graph::{
     DefaultMetadataModel, Direction, Graph, GraphSyncStatus, LinkId, LinkModel, MediaClass, Models,
     NodeId, NodeModel, PortId, PortModel,

@@ -18,7 +18,8 @@ use pipewire::{
 };
 
 use crate::client::{
-    PWResult, PipewireClient, PipewireError, Worker, WorkerTask, audio_source::AudioSource,
+    PWResult, PipewireClient, PipewireError, Worker, WorkerTask,
+    audio_source::{AudioSource, ReadStatus},
     graph::NodeId,
 };
 
@@ -100,8 +101,6 @@ impl ManagedStream {
     pub fn node_id(&self) -> NodeId {
         self.node_id
     }
-
-    pub fn play_audio(&self, _audio_source: Box<dyn AudioSource>) {}
 
     pub fn play(&self) {
         let node_id = self.node_id;
@@ -200,7 +199,7 @@ pub(crate) fn create_playback_stream(
     stream_finished_tx: Sender<()>,
     responder: Sender<PWResult<NodeId>>,
 ) -> PWResult<()> {
-    let audio_info = *audio_source.audio_info();
+    let audio_info = audio_source.audio_spec().to_spa_audio_info()?;
     let num_channels = audio_info.channels();
 
     let props = build_stream_properties(num_channels);
@@ -301,7 +300,9 @@ fn handle_stream_state_change(
                 let node_id = NodeId(stream.node_id());
                 {
                     let mut state = worker.state().borrow_mut();
-                    state.graph_mut().insert_stream(node_id, stream_rc, listener);
+                    state
+                        .graph_mut()
+                        .insert_stream(node_id, stream_rc, listener);
                     state.mark_dirty();
                 }
                 worker.respond_synced(responder.clone(), Ok(node_id));
@@ -338,7 +339,11 @@ fn fail_pending_stream(
 
     let worker_ = worker.clone();
     let _ = worker.sync_barrier(move || {
-        worker_.state().borrow_mut().pending_streams.remove(pending_id);
+        worker_
+            .state()
+            .borrow_mut()
+            .pending_streams
+            .remove(pending_id);
     });
 }
 
@@ -363,15 +368,20 @@ fn process_audio_buffer(
         return;
     }
 
-    let (filled_samples_slice, empty_samples_slice) =
-        audio_source.consumer().pop_partial_slice(f32_samples_slice);
+    let channels = (num_channels as usize).max(1);
+    let usable_len = (f32_samples_slice.len() / channels) * channels;
 
-    if !empty_samples_slice.is_empty() {
-        empty_samples_slice.fill(0.0);
-    }
-
-    if filled_samples_slice.is_empty() {
-        let _ = stream_finished_tx.send(());
+    match audio_source.read_samples(&mut f32_samples_slice[..usable_len]) {
+        ReadStatus::Samples(n) => {
+            f32_samples_slice[n..].fill(0.0);
+        }
+        ReadStatus::Underrun => {
+            f32_samples_slice.fill(0.0);
+        }
+        ReadStatus::Finished => {
+            f32_samples_slice.fill(0.0);
+            let _ = stream_finished_tx.send(());
+        }
     }
 
     let chunk = data.chunk_mut();

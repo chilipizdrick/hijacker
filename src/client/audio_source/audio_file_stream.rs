@@ -1,187 +1,320 @@
-use std::fmt::Debug;
 use std::fs::File;
+use std::io;
 use std::path::Path;
-use std::thread::{self, JoinHandle};
+use std::thread::{self, Thread};
 use std::time::Duration;
-use std::{array, io};
 
-use anyhow::{anyhow, Context};
-use pipewire::spa::param::audio::{AudioFormat, AudioInfoRaw, AudioInfoRawFlags, MAX_CHANNELS};
-use pipewire::spa::sys::spa_audio_channel;
-use rtrb::{Producer, RingBuffer};
-use symphonia::core::audio::{Channels, Position};
-use symphonia::core::codecs::audio::AudioDecoder;
-use symphonia::core::errors::Error;
+use rtrb::{Consumer, Producer, RingBuffer};
+use symphonia::core::audio::{AudioSpec as SymphoniaAudioSpec, ChannelLabel, Channels, Position};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder};
+use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatReader, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 
-use super::AudioSource;
+use super::{
+    AudioSource, AudioSpec, ChannelLayout, ChannelPosition, MAX_AUDIO_CHANNELS, ReadStatus,
+};
+
+const MIN_SLEEP_MICROS: u64 = 2_000;
+const MAX_SLEEP_MICROS: u64 = 100_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AudioSourceError {
+    #[error("failed to open audio file: {0}")]
+    Io(#[from] io::Error),
+    #[error("failed to probe audio format: {0}")]
+    Probe(SymphoniaError),
+    #[error("no default audio track found")]
+    MissingAudioTrack,
+    #[error("missing codec parameters on audio track")]
+    MissingCodecParams,
+    #[error("missing sample rate in audio codec parameters")]
+    MissingSampleRate,
+    #[error("missing channel layout in audio codec parameters")]
+    MissingChannels,
+    #[error("audio track has {count} channels, exceeding maximum of {max}")]
+    TooManyChannels { count: u32, max: usize },
+    #[error("failed to create audio decoder: {0}")]
+    DecoderInit(SymphoniaError),
+    #[error("failed to spawn audio decoder thread: {0}")]
+    ThreadSpawn(io::Error),
+}
 
 #[derive(Debug)]
 pub struct AudioFileStream {
-    audio_info: AudioInfoRaw,
-    consumer: rtrb::Consumer<f32>,
-    _producer_thread_join_handle: JoinHandle<()>,
+    audio_spec: AudioSpec,
+    consumer: Option<Consumer<f32>>,
+    decoder_thread: Thread,
 }
 
 impl AudioFileStream {
-    pub fn new(file_path: impl AsRef<Path>, ring_buffer_length: Duration) -> anyhow::Result<Self> {
-        let format_reader = construct_format_reader_for_file(file_path)
-            .context("could not construct format reader for provided audio file")?;
+    /// Opens an audio file on disk and starts decoding it in a background thread.
+    pub fn from_file(
+        file_path: impl AsRef<Path>,
+        ring_buffer_length: Duration,
+    ) -> Result<Self, AudioSourceError> {
+        let file = File::open(&file_path)?;
+
+        let mut hint = Hint::new();
+        if let Some(ext) = file_path.as_ref().extension() {
+            hint.with_extension(&ext.to_string_lossy());
+        }
+
+        Self::from_media_source(Box::new(file), hint, ring_buffer_length)
+    }
+
+    /// Creates a stream from an in-memory [`io::Cursor`] (such as `Cursor<Vec<u8>>`
+    /// or `Cursor<&'static [u8]>`). `extension_hint` (e.g. `Some("mp3")`) is
+    /// optional and helps Symphonia probe the container format.
+    pub fn from_cursor<T>(
+        cursor: io::Cursor<T>,
+        extension_hint: Option<&str>,
+        ring_buffer_length: Duration,
+    ) -> Result<Self, AudioSourceError>
+    where
+        T: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        let mut hint = Hint::new();
+        if let Some(ext) = extension_hint {
+            hint.with_extension(ext);
+        }
+
+        Self::from_media_source(Box::new(cursor), hint, ring_buffer_length)
+    }
+
+    /// Creates a stream from any Symphonia [`MediaSource`].
+    pub fn from_media_source(
+        source: Box<dyn MediaSource>,
+        hint: Hint,
+        ring_buffer_length: Duration,
+    ) -> Result<Self, AudioSourceError> {
+        let mss = MediaSourceStream::new(source, Default::default());
+        let format_reader = symphonia::default::get_probe()
+            .probe(&hint, mss, Default::default(), Default::default())
+            .map_err(AudioSourceError::Probe)?;
 
         let default_track = format_reader
             .default_track(TrackType::Audio)
-            .context("file does not have a default audio track")?;
-        let codec_params = default_track
+            .ok_or(AudioSourceError::MissingAudioTrack)?;
+        let audio_codec_params = default_track
             .codec_params
             .as_ref()
-            .context("could not read codec parameters from audio track")?;
-        let audio_codec_params = codec_params.audio().expect(
-            "the track is audio so contained codec parameters should also be audio codec parameters",
-        );
+            .and_then(|params| params.audio())
+            .ok_or(AudioSourceError::MissingCodecParams)?;
 
+        let audio_spec = AudioSpec::try_from(audio_codec_params)?;
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(audio_codec_params, &Default::default())
-            .context("could not make format reader")?;
+            .map_err(AudioSourceError::DecoderInit)?;
 
-        let sample_rate = audio_codec_params
-            .sample_rate
-            .context("missing sample rate in audio codec parameters")?;
-
-        let channels = audio_codec_params
-            .channels
-            .as_ref()
-            .context("missing number of channels in audio codec parameters")?;
-
-        let channel_count = channels.count() as u32;
-        if channel_count as usize > MAX_CHANNELS {
-            return Err(anyhow!(
-                "provided has {} channels, while the maximum number of channels is {}",
-                channel_count,
-                MAX_CHANNELS
-            ));
-        }
-
-        let audio_info = construct_audio_info(sample_rate, channels);
-
-        let ring_buffer_capacity =
-            calculate_ring_buffer_size(ring_buffer_length, sample_rate, channel_count);
-        let (producer, consumer) = RingBuffer::new(ring_buffer_capacity);
+        let channel_count = audio_spec.channels();
+        let sample_rate = audio_spec.sample_rate;
+        let capacity =
+            calculate_ring_buffer_capacity(ring_buffer_length, sample_rate, channel_count);
+        let (producer, consumer) = RingBuffer::new(capacity);
 
         let track_id = default_track.id;
-        let samples_per_second = sample_rate as u64 * channel_count as u64;
-        let join_handle = spawn_decoder_thread(
+        let samples_per_second = u64::from(sample_rate) * u64::from(channel_count);
+        let decoder_thread = spawn_decoder_thread(
             format_reader,
             decoder,
             producer,
             track_id,
+            channel_count,
             samples_per_second,
         )
-        .context("could not spawn audio decoder thread")?;
+        .map_err(AudioSourceError::ThreadSpawn)?;
 
         Ok(Self {
-            audio_info,
-            consumer,
-            _producer_thread_join_handle: join_handle,
+            audio_spec,
+            consumer: Some(consumer),
+            decoder_thread,
         })
     }
 }
 
 impl AudioSource for AudioFileStream {
-    fn audio_info(&self) -> &AudioInfoRaw {
-        &self.audio_info
+    fn audio_spec(&self) -> &AudioSpec {
+        &self.audio_spec
     }
-    fn consumer(&mut self) -> &mut rtrb::Consumer<f32> {
-        &mut self.consumer
+
+    fn read_samples(&mut self, buf: &mut [f32]) -> ReadStatus {
+        let Some(consumer) = self.consumer.as_mut() else {
+            return ReadStatus::Finished;
+        };
+
+        let channels = (self.audio_spec.channels() as usize).max(1);
+        let max_frame_samples = (buf.len() / channels) * channels;
+        if max_frame_samples == 0 {
+            return ReadStatus::Samples(0);
+        }
+
+        let available_frame_samples = (consumer.slots() / channels) * channels;
+        let to_read = available_frame_samples.min(max_frame_samples);
+        if to_read > 0 {
+            let (filled, _) = consumer.pop_partial_slice(&mut buf[..to_read]);
+            return ReadStatus::Samples(filled.len());
+        }
+
+        if consumer.is_abandoned() {
+            ReadStatus::Finished
+        } else {
+            ReadStatus::Underrun
+        }
     }
 }
 
-fn construct_format_reader_for_file(
-    file_path: impl AsRef<Path>,
-) -> anyhow::Result<Box<dyn FormatReader>> {
-    let audio_source_file = File::open(&file_path)?;
-    let mss = MediaSourceStream::new(Box::new(audio_source_file), Default::default());
-
-    let mut hint = Hint::new();
-    if let Some(file_extension) = file_path.as_ref().extension() {
-        hint.with_extension(&file_extension.to_string_lossy());
+impl Drop for AudioFileStream {
+    fn drop(&mut self) {
+        // Drop the consumer first so the decoder thread immediately sees
+        // `producer.is_abandoned() == true` when woken.
+        self.consumer = None;
+        self.decoder_thread.unpark();
     }
-    let format_ops = Default::default();
-    let metadata_ops = Default::default();
-
-    symphonia::default::get_probe()
-        .probe(&hint, mss, format_ops, metadata_ops)
-        .map_err(Into::into)
 }
 
-fn calculate_ring_buffer_size(
+impl From<Position> for ChannelPosition {
+    fn from(pos: Position) -> Self {
+        match pos {
+            Position::FRONT_LEFT => Self::FrontLeft,
+            Position::FRONT_RIGHT => Self::FrontRight,
+            Position::FRONT_CENTER => Self::FrontCenter,
+            Position::LFE1 => Self::Lfe,
+            Position::REAR_LEFT => Self::RearLeft,
+            Position::REAR_RIGHT => Self::RearRight,
+            Position::FRONT_LEFT_CENTER => Self::FrontLeftCenter,
+            Position::FRONT_RIGHT_CENTER => Self::FrontRightCenter,
+            Position::REAR_CENTER => Self::RearCenter,
+            Position::SIDE_LEFT => Self::SideLeft,
+            Position::SIDE_RIGHT => Self::SideRight,
+            Position::TOP_CENTER => Self::TopCenter,
+            Position::TOP_FRONT_LEFT => Self::TopFrontLeft,
+            Position::TOP_FRONT_CENTER => Self::TopFrontCenter,
+            Position::TOP_FRONT_RIGHT => Self::TopFrontRight,
+            Position::TOP_REAR_LEFT => Self::TopRearLeft,
+            Position::TOP_REAR_CENTER => Self::TopRearCenter,
+            Position::TOP_REAR_RIGHT => Self::TopRearRight,
+            Position::LFE2 => Self::Lfe2,
+            Position::TOP_SIDE_LEFT => Self::TopSideLeft,
+            Position::TOP_SIDE_RIGHT => Self::TopSideRight,
+            Position::BOTTOM_FRONT_CENTER => Self::BottomFrontCenter,
+            Position::BOTTOM_FRONT_LEFT => Self::BottomFrontLeft,
+            Position::BOTTOM_FRONT_RIGHT => Self::BottomFrontRight,
+            Position::FRONT_LEFT_WIDE => Self::FrontLeftWide,
+            Position::FRONT_RIGHT_WIDE => Self::FrontRightWide,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl TryFrom<&Channels> for ChannelLayout {
+    type Error = AudioSourceError;
+
+    fn try_from(channels: &Channels) -> Result<Self, Self::Error> {
+        let count = channels.count();
+        if count == 0 {
+            return Err(AudioSourceError::MissingChannels);
+        }
+        if count > MAX_AUDIO_CHANNELS {
+            return Err(AudioSourceError::TooManyChannels {
+                count: count as u32,
+                max: MAX_AUDIO_CHANNELS,
+            });
+        }
+
+        match channels {
+            // Symphonia encodes mono as a single `FRONT_CENTER` bit.
+            Channels::Positioned(pos) if *pos == Position::FRONT_CENTER => {
+                Ok(Self::Positioned(vec![ChannelPosition::Mono]))
+            }
+            Channels::Positioned(pos) => Ok(Self::Positioned(
+                pos.into_iter().map(ChannelPosition::from).collect(),
+            )),
+            Channels::Custom(labels)
+                if labels
+                    .iter()
+                    .all(|label| matches!(label, ChannelLabel::Positioned(_))) =>
+            {
+                let positions = labels
+                    .iter()
+                    .map(|label| match label {
+                        ChannelLabel::Positioned(pos) => ChannelPosition::from(*pos),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                Ok(Self::Positioned(positions))
+            }
+            _ => Ok(Self::Unpositioned(count as u32)),
+        }
+    }
+}
+
+impl TryFrom<&AudioCodecParameters> for AudioSpec {
+    type Error = AudioSourceError;
+
+    fn try_from(params: &AudioCodecParameters) -> Result<Self, Self::Error> {
+        let sample_rate = params
+            .sample_rate
+            .filter(|&rate| rate > 0)
+            .ok_or(AudioSourceError::MissingSampleRate)?;
+        let channels = params
+            .channels
+            .as_ref()
+            .ok_or(AudioSourceError::MissingChannels)?;
+        let layout = ChannelLayout::try_from(channels)?;
+
+        Ok(Self {
+            sample_rate,
+            layout,
+        })
+    }
+}
+
+impl TryFrom<&SymphoniaAudioSpec> for AudioSpec {
+    type Error = AudioSourceError;
+
+    fn try_from(spec: &SymphoniaAudioSpec) -> Result<Self, Self::Error> {
+        let sample_rate = spec.rate();
+        if sample_rate == 0 {
+            return Err(AudioSourceError::MissingSampleRate);
+        }
+        let layout = ChannelLayout::try_from(spec.channels())?;
+
+        Ok(Self {
+            sample_rate,
+            layout,
+        })
+    }
+}
+
+impl TryFrom<&dyn FormatReader> for AudioSpec {
+    type Error = AudioSourceError;
+
+    fn try_from(reader: &dyn FormatReader) -> Result<Self, Self::Error> {
+        let track = reader
+            .default_track(TrackType::Audio)
+            .ok_or(AudioSourceError::MissingAudioTrack)?;
+        let audio_params = track
+            .codec_params
+            .as_ref()
+            .and_then(|params| params.audio())
+            .ok_or(AudioSourceError::MissingCodecParams)?;
+
+        Self::try_from(audio_params)
+    }
+}
+
+/// Computes a frame-aligned ring buffer sample capacity (always a non-zero
+/// multiple of `channel_count`).
+fn calculate_ring_buffer_capacity(
     ring_buffer_length: Duration,
     sample_rate: u32,
     channel_count: u32,
 ) -> usize {
-    ((ring_buffer_length.as_secs_f64() * sample_rate as f64 * channel_count as f64) as usize).max(1)
-}
-
-fn construct_audio_info(sample_rate: u32, channels: &Channels) -> AudioInfoRaw {
-    let mut audio_info = AudioInfoRaw::new();
-
-    #[cfg(target_endian = "little")]
-    audio_info.set_format(AudioFormat::F32LE);
-    #[cfg(target_endian = "big")]
-    audio_info.set_format(AudioFormat::F32BE);
-
-    audio_info.set_rate(sample_rate);
-    audio_info.set_channels(channels.count() as u32);
-
-    if let Channels::Positioned(position) = channels {
-        let position_map = position_to_spa_audio_channel_map(position);
-        audio_info.set_position(position_map);
-    } else {
-        audio_info.set_flags(AudioInfoRawFlags::UNPOSITIONED);
-    }
-
-    audio_info
-}
-
-fn position_to_spa_audio_channel_map(position: &Position) -> [spa_audio_channel; MAX_CHANNELS] {
-    use pipewire::spa::sys::*;
-
-    const CHANNEL_MAP: [spa_audio_channel; 26] = [
-        SPA_AUDIO_CHANNEL_FL,
-        SPA_AUDIO_CHANNEL_FR,
-        SPA_AUDIO_CHANNEL_FC,
-        SPA_AUDIO_CHANNEL_LFE,
-        SPA_AUDIO_CHANNEL_RL,
-        SPA_AUDIO_CHANNEL_RR,
-        SPA_AUDIO_CHANNEL_FLC,
-        SPA_AUDIO_CHANNEL_FRC,
-        SPA_AUDIO_CHANNEL_RC,
-        SPA_AUDIO_CHANNEL_SL,
-        SPA_AUDIO_CHANNEL_SR,
-        SPA_AUDIO_CHANNEL_TC,
-        SPA_AUDIO_CHANNEL_TFL,
-        SPA_AUDIO_CHANNEL_TFC,
-        SPA_AUDIO_CHANNEL_TFR,
-        SPA_AUDIO_CHANNEL_TRL,
-        SPA_AUDIO_CHANNEL_TRC,
-        SPA_AUDIO_CHANNEL_TRR,
-        SPA_AUDIO_CHANNEL_LFE2,
-        SPA_AUDIO_CHANNEL_TSL,
-        SPA_AUDIO_CHANNEL_TSR,
-        SPA_AUDIO_CHANNEL_BC,
-        SPA_AUDIO_CHANNEL_BLC,
-        SPA_AUDIO_CHANNEL_BRC,
-        SPA_AUDIO_CHANNEL_FLW,
-        SPA_AUDIO_CHANNEL_FRW,
-    ];
-
-    let mut iter = position.into_iter().filter_map(|pos| {
-        let idx = pos.bits().trailing_zeros() as usize;
-        CHANNEL_MAP.get(idx).copied()
-    });
-
-    array::from_fn(|_| iter.next().unwrap_or(SPA_AUDIO_CHANNEL_UNKNOWN))
+    let frames =
+        ((ring_buffer_length.as_secs_f64() * f64::from(sample_rate)).ceil() as usize).max(1);
+    frames.saturating_mul(channel_count as usize)
 }
 
 fn spawn_decoder_thread(
@@ -189,74 +322,154 @@ fn spawn_decoder_thread(
     mut decoder: Box<dyn AudioDecoder>,
     mut producer: Producer<f32>,
     track_id: u32,
+    channel_count: u32,
     samples_per_second: u64,
-) -> io::Result<JoinHandle<()>> {
+) -> io::Result<Thread> {
     let ring_buffer_capacity = producer.buffer().capacity();
+    let expected_channels = channel_count as usize;
 
-    let decoder_loop_fn = move || {
-        let mut sample_buf: Vec<f32> = Vec::new();
+    let handle = thread::Builder::new()
+        .name("AudioFileStream".into())
+        .spawn(move || {
+            let mut sample_buf: Vec<f32> = Vec::new();
 
-        loop {
-            if producer.is_abandoned() {
-                return;
-            }
-
-            let packet = match format_reader.next_packet() {
-                Ok(Some(packet)) => packet,
-                Err(Error::DecodeError(_)) => continue,
-                Ok(None) | Err(_) => return,
-            };
-
-            if packet.track_id != track_id {
-                continue;
-            }
-
-            let decoded = match decoder.decode(&packet) {
-                Ok(v) => v,
-                Err(Error::ResetRequired) => {
-                    decoder.reset();
-                    continue;
-                }
-                Err(Error::DecodeError(_) | Error::IoError(_)) => continue,
-                Err(_) => return,
-            };
-
-            let num_samples = decoded.frames() * decoded.spec().channels().count();
-            sample_buf.resize(num_samples, 0.0);
-            decoded.copy_to_slice_interleaved(&mut sample_buf);
-
-            let mut current_sample_idx = 0;
-            let samples_len = sample_buf.len();
-
-            while current_sample_idx < samples_len {
+            loop {
                 if producer.is_abandoned() {
                     return;
                 }
 
-                let available = producer.slots();
-                if available > 0 {
-                    let new_sample_idx = (current_sample_idx + available).min(samples_len);
-                    producer
-                        .push_entire_slice(&sample_buf[current_sample_idx..new_sample_idx])
-                        .expect("should be enough space in the ring buffer");
-                    current_sample_idx = new_sample_idx;
+                let packet = match format_reader.next_packet() {
+                    Ok(Some(packet)) => packet,
+                    Err(SymphoniaError::DecodeError(_)) => continue,
+                    Ok(None) | Err(_) => return,
+                };
+
+                if packet.track_id != track_id {
+                    continue;
                 }
 
-                if current_sample_idx < samples_len {
-                    let remaining_needed = (samples_len - current_sample_idx) as u64;
-                    let target_free_slots = (ring_buffer_capacity as u64 / 2)
-                        .min(remaining_needed)
-                        .max(1);
+                let decoded = match decoder.decode(&packet) {
+                    Ok(v) => v,
+                    Err(SymphoniaError::ResetRequired) => {
+                        decoder.reset();
+                        continue;
+                    }
+                    Err(SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_)) => continue,
+                    Err(_) => return,
+                };
 
-                    let sleep_micros = (target_free_slots * 1_000_000) / samples_per_second.max(1);
+                let decoded_channels = decoded.spec().channels().count();
+                if decoded_channels != expected_channels {
+                    continue;
+                }
 
-                    thread::sleep(Duration::from_micros(sleep_micros));
+                let num_samples = decoded.frames() * decoded_channels;
+                sample_buf.resize(num_samples, 0.0);
+                decoded.copy_to_slice_interleaved(&mut sample_buf);
+
+                if !push_frames_to_ring_buffer(
+                    &mut producer,
+                    &sample_buf,
+                    expected_channels,
+                    ring_buffer_capacity,
+                    samples_per_second,
+                ) {
+                    return;
                 }
             }
-        }
-    };
+        })?;
 
-    thread::Builder::new()
-        .name("AudioFileDecoder".into())
-        .spawn(decoder_loop_fn)
+    Ok(handle.thread().clone())
+}
+
+/// Pushes `samples` in whole multi-channel frames into `producer`, parking
+/// between retries if full. Returns `false` if the consumer was dropped.
+fn push_frames_to_ring_buffer(
+    producer: &mut Producer<f32>,
+    samples: &[f32],
+    channels: usize,
+    ring_buffer_capacity: usize,
+    samples_per_second: u64,
+) -> bool {
+    let mut remaining = samples;
+
+    while !remaining.is_empty() {
+        if producer.is_abandoned() {
+            return false;
+        }
+
+        let writable = (producer.slots() / channels) * channels;
+        if writable > 0 {
+            let to_push = writable.min(remaining.len());
+            let (pushed, _) = producer.push_partial_slice(&remaining[..to_push]);
+            remaining = &remaining[pushed.len()..];
+        }
+
+        if !remaining.is_empty() {
+            let target_free_slots = (ring_buffer_capacity as u64 / 2)
+                .min(remaining.len() as u64)
+                .max(channels as u64);
+            let sleep_micros = ((target_free_slots * 1_000_000) / samples_per_second.max(1))
+                .clamp(MIN_SLEEP_MICROS, MAX_SLEEP_MICROS);
+
+            thread::park_timeout(Duration::from_micros(sleep_micros));
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_capacity_is_always_frame_aligned() {
+        assert_eq!(calculate_ring_buffer_capacity(Duration::ZERO, 48_000, 2), 2);
+        assert_eq!(
+            calculate_ring_buffer_capacity(Duration::from_millis(10), 44_100, 6),
+            441 * 6
+        );
+        assert_eq!(
+            calculate_ring_buffer_capacity(Duration::from_millis(1), 44_100, 2) % 2,
+            0
+        );
+    }
+
+    #[test]
+    fn symphonia_channels_map_to_channel_layout() {
+        assert_eq!(
+            ChannelLayout::try_from(&Channels::Positioned(Position::FRONT_CENTER)).unwrap(),
+            ChannelLayout::Positioned(vec![ChannelPosition::Mono])
+        );
+        assert_eq!(
+            ChannelLayout::try_from(&Channels::Positioned(
+                Position::FRONT_LEFT | Position::FRONT_RIGHT
+            ))
+            .unwrap(),
+            ChannelLayout::Positioned(vec![
+                ChannelPosition::FrontLeft,
+                ChannelPosition::FrontRight,
+            ])
+        );
+        assert_eq!(
+            ChannelLayout::try_from(&Channels::Custom(
+                vec![
+                    ChannelLabel::Positioned(Position::FRONT_RIGHT),
+                    ChannelLabel::Positioned(Position::FRONT_LEFT),
+                ]
+                .into_boxed_slice()
+            ))
+            .unwrap(),
+            ChannelLayout::Positioned(vec![
+                ChannelPosition::FrontRight,
+                ChannelPosition::FrontLeft,
+            ])
+        );
+        assert_eq!(
+            ChannelLayout::try_from(&Channels::Discrete(4)).unwrap(),
+            ChannelLayout::Unpositioned(4)
+        );
+        assert!(ChannelLayout::try_from(&Channels::None).is_err());
+    }
 }
