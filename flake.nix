@@ -15,7 +15,13 @@
     nix-github-actions,
     ...
   }: let
-    forEachSystem = nixpkgs.lib.genAttrs nixpkgs.lib.systems.flakeExposed;
+    lib = nixpkgs.lib;
+    linuxSystems = lib.filter (lib.hasSuffix "-linux") lib.systems.flakeExposed;
+    forEachSystem = lib.genAttrs linuxSystems;
+    ciSystems = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ];
   in {
     packages = forEachSystem (system: let
       pkgs = nixpkgs.legacyPackages.${system};
@@ -34,17 +40,17 @@
       default = pkgs.mkShell.override {stdenv = pkgs.llvmPackages.stdenv;} {
         nativeBuildInputs = [
           pkgs.pkg-config
-          # pkgs.rustc
-          # pkgs.cargo
-          # pkgs.rustfmt
-          # pkgs.clippy
-          # pkgs.rust-analyzer
+          pkgs.cargo
         ];
         buildInputs = libs;
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs;
+        LD_LIBRARY_PATH = lib.makeLibraryPath libs;
       };
     });
 
-    githubActions = nix-github-actions.lib.mkGithubMatrix {checks = self.packages;};
+    githubActions = nix-github-actions.lib.mkGithubMatrix {
+      checks = lib.genAttrs ciSystems (system: {
+        inherit (self.packages.${system}) hijacker;
+      });
+    };
   };
 }
