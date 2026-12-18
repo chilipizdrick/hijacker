@@ -16,6 +16,13 @@ pub use symphonia;
 
 #[cfg(feature = "audio-file")]
 pub use audio_source::{AudioFileStream, AudioSourceError};
+#[cfg(feature = "normalization")]
+pub use audio_source::{
+    DEFAULT_LIMITER_THRESHOLD_DBFS, DEFAULT_MAX_GAIN_DB, DEFAULT_TARGET_LUFS, FileLoudnessCache,
+    GainAudioSource, LoudnessCache, LoudnessMeasurement, MemoryLoudnessCache, NormalizationConfig,
+    NormalizationError, NormalizedAudioFileStream, analyze_file, analyze_media_source, hash_bytes,
+    hash_file,
+};
 pub use audio_source::{
     AudioSource, AudioSpec, AudioSpecError, ChannelLayout, ChannelPosition, MAX_AUDIO_CHANNELS,
     ReadStatus,

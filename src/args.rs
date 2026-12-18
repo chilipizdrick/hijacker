@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-pub const DEFAULT_NORMALIZATION_LEVEL: f32 = 10.0;
+pub const DEFAULT_NORMALIZATION_LEVEL: f32 = pw_client::DEFAULT_TARGET_LUFS;
 pub const DEFAULT_AUDIO_RING_BUFFER_SIZE_MILLIS: u64 = 1000;
 
 #[derive(Debug, Clone, Parser)]
@@ -45,7 +45,63 @@ pub struct PlayArgs {
     #[arg(short = 'b', long = "buffer-size", default_value_t = DEFAULT_AUDIO_RING_BUFFER_SIZE_MILLIS)]
     pub audio_ring_buffer_size_millis: u64,
 
-    /// Level in dB to normalize played audio volume to.
-    #[arg(short = 'n', long = "normalization-level", default_value_t = DEFAULT_NORMALIZATION_LEVEL)]
+    /// Target loudness in LUFS to normalize played audio to (e.g. -14.0, -16.0).
+    #[arg(
+        short = 'n',
+        long = "normalization-level",
+        default_value_t = DEFAULT_NORMALIZATION_LEVEL,
+        allow_hyphen_values = true,
+    )]
     pub normalization_level: f32,
+
+    /// Disable loudness normalization and caching; play audio at its original level.
+    #[arg(long = "no-normalize")]
+    pub no_normalize: bool,
+
+    /// Custom path to the loudness cache file (defaults to $XDG_CACHE_HOME/hijacker/loudness_v1.json).
+    #[arg(long = "cache-path")]
+    pub cache_path: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_negative_lufs_and_cache_flags() {
+        let cli = CliArgs::try_parse_from([
+            "hijacker",
+            "play",
+            "clip.wav",
+            "-n",
+            "-23.5",
+            "--cache-path",
+            "/tmp/custom-cache.json",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Command::Play(args) => {
+                assert_eq!(args.file_path, PathBuf::from("clip.wav"));
+                assert_eq!(args.normalization_level, -23.5);
+                assert!(!args.no_normalize);
+                assert_eq!(
+                    args.cache_path,
+                    Some(PathBuf::from("/tmp/custom-cache.json"))
+                );
+            }
+            _ => panic!("expected Play subcommand"),
+        }
+
+        let no_norm =
+            CliArgs::try_parse_from(["hijacker", "play", "clip.wav", "--no-normalize"]).unwrap();
+        match no_norm.command {
+            Command::Play(args) => {
+                assert_eq!(args.normalization_level, DEFAULT_NORMALIZATION_LEVEL);
+                assert!(args.no_normalize);
+                assert_eq!(args.cache_path, None);
+            }
+            _ => panic!("expected Play subcommand"),
+        }
+    }
 }

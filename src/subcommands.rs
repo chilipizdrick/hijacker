@@ -2,7 +2,10 @@ use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, anyhow};
 use log::debug;
-use pw_client::{AudioFileStream, LinkToggleResult, Models, NodeId, NodeModel, PipewireClient};
+use pw_client::{
+    AudioFileStream, AudioSource, FileLoudnessCache, LinkToggleResult, Models, NodeId, NodeModel,
+    NormalizationConfig, NormalizedAudioFileStream, PipewireClient,
+};
 
 use crate::args::{LinkArgs, PlayArgs};
 
@@ -28,12 +31,10 @@ fn play_with_snapshot(
     debug!("target consumer node IDs: {target_node_ids:?}");
 
     let buffer_size = Duration::from_millis(args.audio_ring_buffer_size_millis);
-    let audio_source = AudioFileStream::from_file(&args.file_path, buffer_size)
-        .with_context(|| format!("failed to load audio file: {}", args.file_path.display()))?;
-    debug!("created audio source: {audio_source:?}");
+    let audio_source = open_audio_source(&args, buffer_size)?;
 
     let stream = client
-        .stream_builder(Box::new(audio_source))
+        .stream_builder(audio_source)
         .with_name("hijacker")
         .with_autoconnect(true)
         .with_autoplay(false)
@@ -55,6 +56,47 @@ fn play_with_snapshot(
     stream.wait_until_finished()?;
 
     Ok(())
+}
+
+fn open_audio_source(
+    args: &PlayArgs,
+    buffer_size: Duration,
+) -> anyhow::Result<Box<dyn AudioSource>> {
+    if args.no_normalize {
+        let stream = AudioFileStream::from_file(&args.file_path, buffer_size)
+            .with_context(|| format!("failed to load audio file: {}", args.file_path.display()))?;
+        debug!("created unnormalized audio source: {stream:?}");
+        return Ok(Box::new(stream));
+    }
+
+    let mut cache = match &args.cache_path {
+        Some(path) => FileLoudnessCache::open(path),
+        None => FileLoudnessCache::for_app("hijacker")
+            .context("failed to determine loudness cache path")?,
+    };
+    let config = NormalizationConfig::new(args.normalization_level);
+    let stream = NormalizedAudioFileStream::from_file_with_cache(
+        &args.file_path,
+        buffer_size,
+        config,
+        Some(&mut cache),
+    )
+    .with_context(|| {
+        format!(
+            "failed to load and normalize audio file: {}",
+            args.file_path.display()
+        )
+    })?;
+
+    debug!(
+        "created normalized audio source (cache_hit={}, cache={}, target={:.1} LUFS, measured={:?}, gain={:+.2} dB)",
+        stream.cache_hit(),
+        cache.path().display(),
+        config.target_lufs,
+        stream.measurement(),
+        stream.gain_db(),
+    );
+    Ok(Box::new(stream))
 }
 
 /// Like `play`, but uses the provided node as reference "microphone" only if an

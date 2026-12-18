@@ -7,9 +7,18 @@ use pipewire::spa::{
 
 #[cfg(feature = "audio-file")]
 pub mod audio_file_stream;
+#[cfg(feature = "normalization")]
+pub mod normalization;
 
 #[cfg(feature = "audio-file")]
 pub use audio_file_stream::{AudioFileStream, AudioSourceError};
+#[cfg(feature = "normalization")]
+pub use normalization::{
+    DEFAULT_LIMITER_THRESHOLD_DBFS, DEFAULT_MAX_GAIN_DB, DEFAULT_TARGET_LUFS, FileLoudnessCache,
+    GainAudioSource, LoudnessCache, LoudnessMeasurement, MemoryLoudnessCache, NormalizationConfig,
+    NormalizationError, NormalizedAudioFileStream, analyze_file, analyze_media_source, hash_bytes,
+    hash_file,
+};
 
 /// Maximum number of audio channels supported by PipeWire SPA.
 pub const MAX_AUDIO_CHANNELS: usize = MAX_CHANNELS;

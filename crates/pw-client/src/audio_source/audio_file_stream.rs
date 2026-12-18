@@ -91,24 +91,12 @@ impl AudioFileStream {
         hint: Hint,
         ring_buffer_length: Duration,
     ) -> Result<Self, AudioSourceError> {
-        let mss = MediaSourceStream::new(source, Default::default());
-        let format_reader = symphonia::default::get_probe()
-            .probe(&hint, mss, Default::default(), Default::default())
-            .map_err(AudioSourceError::Probe)?;
-
-        let default_track = format_reader
-            .default_track(TrackType::Audio)
-            .ok_or(AudioSourceError::MissingAudioTrack)?;
-        let audio_codec_params = default_track
-            .codec_params
-            .as_ref()
-            .and_then(|params| params.audio())
-            .ok_or(AudioSourceError::MissingCodecParams)?;
-
-        let audio_spec = AudioSpec::try_from(audio_codec_params)?;
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(audio_codec_params, &Default::default())
-            .map_err(AudioSourceError::DecoderInit)?;
+        let ProbedAudioTrack {
+            format_reader,
+            decoder,
+            audio_spec,
+            track_id,
+        } = probe_audio_track(source, hint)?;
 
         let channel_count = audio_spec.channels();
         let sample_rate = audio_spec.sample_rate();
@@ -116,7 +104,6 @@ impl AudioFileStream {
             calculate_ring_buffer_capacity(ring_buffer_length, sample_rate, channel_count);
         let (producer, consumer) = RingBuffer::new(capacity);
 
-        let track_id = default_track.id;
         let samples_per_second = u64::from(sample_rate) * u64::from(channel_count);
         let decoder_thread = spawn_decoder_thread(
             format_reader,
@@ -134,6 +121,46 @@ impl AudioFileStream {
             decoder_thread,
         })
     }
+}
+
+pub(super) struct ProbedAudioTrack {
+    pub(super) format_reader: Box<dyn FormatReader>,
+    pub(super) decoder: Box<dyn AudioDecoder>,
+    pub(super) audio_spec: AudioSpec,
+    pub(super) track_id: u32,
+}
+
+pub(super) fn probe_audio_track(
+    source: Box<dyn MediaSource>,
+    hint: Hint,
+) -> Result<ProbedAudioTrack, AudioSourceError> {
+    let mss = MediaSourceStream::new(source, Default::default());
+    let format_reader = symphonia::default::get_probe()
+        .probe(&hint, mss, Default::default(), Default::default())
+        .map_err(AudioSourceError::Probe)?;
+
+    let default_track = format_reader
+        .default_track(TrackType::Audio)
+        .ok_or(AudioSourceError::MissingAudioTrack)?;
+    let audio_codec_params = default_track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .ok_or(AudioSourceError::MissingCodecParams)?;
+
+    let audio_spec = AudioSpec::try_from(audio_codec_params)?;
+    let decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(audio_codec_params, &Default::default())
+        .map_err(AudioSourceError::DecoderInit)?;
+
+    let track_id = default_track.id;
+
+    Ok(ProbedAudioTrack {
+        format_reader,
+        decoder,
+        audio_spec,
+        track_id,
+    })
 }
 
 impl AudioSource for AudioFileStream {
