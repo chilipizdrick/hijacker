@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 
 use log::error;
 use pipewire::context::ContextRc;
-use pipewire::core::{self, CoreRc, PW_ID_CORE};
+use pipewire::core::{self, Core, CoreRc, PW_ID_CORE};
 use pipewire::main_loop::MainLoopRc;
 use pipewire::metadata::MetadataListener;
 use pipewire::properties::{PropertiesBox, properties};
@@ -24,11 +24,13 @@ use pipewire::spa::pod::serialize::PodSerializer;
 use pipewire::spa::pod::{self, Pod};
 use pipewire::spa::sys::{SPA_PARAM_EnumFormat, SPA_TYPE_OBJECT_Format};
 use pipewire::spa::utils::dict::DictRef;
+use pipewire::spa::utils::result::AsyncSeq;
 use pipewire::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
 use pipewire::types::ObjectType;
 use pipewire::{channel, spa};
 
 use crate::audio_source::AudioSource;
+use graph::{GraphSyncStatus, parse_named_entry};
 use types::{
     DefaultMetadata, Direction, LinkId, LinkModel, LinkToggleResult, MediaClass, ModelSnapshot,
     NodeId, NodeModel, PortId, PortModel, StreamBuilder, StreamConfig,
@@ -53,8 +55,7 @@ pub type PWResult<T> = std::result::Result<T, PipewireError>;
 #[derive(Default)]
 pub struct WorkerState {
     snapshot: ModelSnapshot,
-    pending_syncs: HashMap<i32, SyncCallback>,
-    sync_generation: u64,
+    sync: SyncEngine,
     active_streams: HashMap<NodeId, StreamRc>,        // -
     active_stream_listeners: Vec<StreamListener<()>>, // -
     active_links: HashMap<LinkId, pipewire::link::Link>, // -
@@ -65,17 +66,101 @@ pub struct WorkerState {
 
 pub type SyncCallback = Box<dyn FnOnce()>;
 
+/// Tracks PipeWire `core.sync(0)` round-trips and dirty generations inside
+/// [`WorkerState`], allowing `Worker` to settle across dynamic proxy bindings
+/// signaled by [`graph::Graph`].
 #[derive(Default)]
-struct SyncEngine {
+pub struct SyncEngine {
     pending_sync_callbacks: HashMap<i32, SyncCallback>,
-    sync_generation: u32,
+    sync_generation: u64,
+    synced_generation: u64,
+}
+
+impl SyncEngine {
+    pub fn generation(&self) -> u64 {
+        self.sync_generation
+    }
+
+    pub fn synced_generation(&self) -> u64 {
+        self.synced_generation
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.synced_generation == self.sync_generation
+    }
+
+    pub fn has_pending_syncs(&self) -> bool {
+        !self.pending_sync_callbacks.is_empty()
+    }
+
+    /// Marks that an asynchronous PipeWire request (such as binding a proxy or
+    /// querying params) was issued and must be waited on by the next sync barrier.
+    pub fn mark_dirty(&mut self) -> u64 {
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_generation
+    }
+
+    /// Consumes a [`GraphSyncStatus`] returned by [`graph::Graph`] and advances
+    /// the sync generation if an asynchronous PipeWire request was issued.
+    pub fn record_graph_sync(&mut self, status: GraphSyncStatus) -> Option<u64> {
+        match status {
+            GraphSyncStatus::Settled => None,
+            GraphSyncStatus::SyncNeeded { generation } => {
+                let next = self.sync_generation.wrapping_add(1).max(generation);
+                self.sync_generation = next;
+                Some(next)
+            }
+        }
+    }
+
+    /// Records that a `core.sync(0)` round-trip initiated at `generation`
+    /// completed on the server.
+    pub fn mark_synced(&mut self, generation: u64) {
+        if generation > self.synced_generation {
+            self.synced_generation = generation;
+        }
+    }
+
+    /// Issues a single `core.sync(0)` round-trip and stores `callback` to run
+    /// once `core::done(PW_ID_CORE, seq)` arrives.
+    pub fn sync_barrier(
+        &mut self,
+        core: &Core,
+        callback: impl FnOnce() + 'static,
+    ) -> Result<(), pipewire::Error> {
+        let seq = core.sync(0)?;
+        self.pending_sync_callbacks
+            .insert(seq.raw(), Box::new(callback));
+        Ok(())
+    }
+
+    /// Removes and returns the callback matching a `core::done` event, if any.
+    ///
+    /// Returning the callback lets the caller release any `RefMut<WorkerState>`
+    /// borrow before executing it, preventing re-entrant borrow panics when a
+    /// callback schedules another sync round-trip.
+    pub fn take_done_callback(&mut self, id: u32, seq: AsyncSeq) -> Option<SyncCallback> {
+        if id == PW_ID_CORE {
+            self.pending_sync_callbacks.remove(&seq.raw())
+        } else {
+            None
+        }
+    }
 }
 
 impl WorkerState {
+    pub fn sync(&self) -> &SyncEngine {
+        &self.sync
+    }
+
+    pub fn sync_mut(&mut self) -> &mut SyncEngine {
+        &mut self.sync
+    }
+
     /// Marks that an asynchronous PipeWire request (such as binding a proxy or
     /// querying params) was issued and must be waited on by the next sync barrier.
     pub fn mark_dirty(&mut self) {
-        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync.mark_dirty();
     }
 }
 
@@ -341,12 +426,10 @@ impl Worker {
     }
 
     fn sync_barrier(&self, callback: impl FnOnce() + 'static) -> Result<(), pipewire::Error> {
-        let seq = self.core.sync(0)?;
         self.state
             .borrow_mut()
-            .pending_syncs
-            .insert(seq.raw(), Box::new(callback));
-        Ok(())
+            .sync
+            .sync_barrier(&self.core, callback)
     }
 
     /// Performs core.sync(0) and if the sync was successfull, sends value to the caller thread.
@@ -366,12 +449,18 @@ impl Worker {
     /// Repeatedly issues `core.sync(0)` until a full PipeWire round-trip completes
     /// without binding new proxies or marking worker state dirty.
     fn sync_until_settled(&self, responder: Sender<PWResult<()>>) {
-        let gen_before = self.state.borrow().sync_generation;
+        let gen_before = self.state.borrow().sync.generation();
         let self_ = self.clone();
         let responder_ = responder.clone();
 
         let sync_res = self.sync_barrier(move || {
-            if self_.state.borrow().sync_generation != gen_before {
+            let settled = {
+                let mut state = self_.state.borrow_mut();
+                state.sync.mark_synced(gen_before);
+                state.sync.generation() == gen_before
+            };
+
+            if !settled {
                 self_.sync_until_settled(responder_);
             } else {
                 let _ = responder_.send(Ok(()));
@@ -398,11 +487,9 @@ impl Worker {
         self.core
             .add_listener_local()
             .done(move |id, seq| {
-                if id == PW_ID_CORE {
-                    let cb = state.borrow_mut().pending_syncs.remove(&seq.raw());
-                    if let Some(cb) = cb {
-                        cb();
-                    }
+                let cb = state.borrow_mut().sync.take_done_callback(id, seq);
+                if let Some(cb) = cb {
+                    cb();
                 }
             })
             .register()
@@ -796,31 +883,60 @@ impl Worker {
     }
 }
 
-fn parse_named_entry(object: &str) -> Option<String> {
-    let stripped_obj = object.trim().strip_circumfix('{', '}')?.trim();
-    let stripped_obj = stripped_obj.strip_suffix(',').unwrap_or(stripped_obj);
-    let mut prop_value = stripped_obj.split(':');
-    let prop = prop_value.next()?.trim().strip_circumfix('"', '"')?;
-    let entry = prop_value.next()?.trim().strip_circumfix('"', '"')?;
-    if prop == "name" {
-        Some(entry.into())
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod test {
+    use std::cell::Cell;
+
     use super::*;
 
     #[test]
     fn parse_default_metadata_prop() {
         let json = r#"
             {
-                "name": "something",
+                "name": "something"
             }
         "#;
 
         assert_eq!(parse_named_entry(json), Some("something".to_string()));
+    }
+
+    #[test]
+    fn sync_engine_tracks_graph_status_and_core_done() {
+        let mut engine = SyncEngine::default();
+        assert!(engine.is_settled());
+        assert_eq!(engine.generation(), 0);
+
+        assert_eq!(engine.record_graph_sync(GraphSyncStatus::Settled), None);
+        assert!(engine.is_settled());
+
+        assert_eq!(
+            engine.record_graph_sync(GraphSyncStatus::SyncNeeded { generation: 1 }),
+            Some(1)
+        );
+        assert!(!engine.is_settled());
+
+        let called = Rc::new(Cell::new(false));
+        let called_ = Rc::clone(&called);
+        engine
+            .pending_sync_callbacks
+            .insert(42, Box::new(move || called_.set(true)));
+
+        // Non-core object IDs must be ignored.
+        assert!(
+            engine
+                .take_done_callback(99, AsyncSeq::from_raw(42))
+                .is_none()
+        );
+        assert!(engine.has_pending_syncs());
+
+        let cb = engine
+            .take_done_callback(PW_ID_CORE, AsyncSeq::from_raw(42))
+            .expect("expected pending sync callback");
+        assert!(!engine.has_pending_syncs());
+        cb();
+        assert!(called.get());
+
+        engine.mark_synced(1);
+        assert!(engine.is_settled());
     }
 }
