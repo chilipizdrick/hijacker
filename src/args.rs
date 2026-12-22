@@ -6,6 +6,7 @@ pub const DEFAULT_NORMALIZATION_LEVEL: f32 = pw_client::DEFAULT_TARGET_LUFS;
 pub const DEFAULT_AUDIO_RING_BUFFER_SIZE_MILLIS: u64 = 1000;
 
 #[derive(Debug, Clone, Parser)]
+#[command(version)]
 pub struct CliArgs {
     #[command(subcommand)]
     pub command: Command,
